@@ -4130,6 +4130,179 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // #319: only the replacement proposal can ever execute, and only after
+    // its own full timelock
+    // -----------------------------------------------------------------------
+
+    /// Upload this crate's own WASM so an `upgrade` can actually execute.
+    fn upload_real_wasm(env: &Env) -> BytesN<32> {
+        let wasm_bytes = include_bytes!("../target/wasm32v1-none/release/certchain_stellar.wasm");
+        env.deployer()
+            .upload_contract_wasm(soroban_sdk::Bytes::from_slice(env, wasm_bytes))
+    }
+
+    #[test]
+    fn test_replacement_proposal_executes_only_after_its_own_timelock() {
+        use soroban_sdk::testutils::Ledger;
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash_a = dummy_hash(&env, 0xA1);
+        let hash_b = upload_real_wasm(&env);
+
+        let start = env.ledger().sequence();
+        client.propose_upgrade(&hash_a);
+        let mid = start + UPGRADE_TIMELOCK_LEDGERS / 2;
+        env.ledger().set_sequence_number(mid);
+        client.propose_upgrade(&hash_b);
+        let b_ready = mid + UPGRADE_TIMELOCK_LEDGERS;
+
+        // One ledger short of B's timelock: still locked, and A is gone.
+        env.ledger().set_sequence_number(b_ready - 1);
+        assert_eq!(
+            client.try_upgrade(&hash_b),
+            Err(Ok(ContractError::UpgradeTimelockActive))
+        );
+        assert_eq!(
+            client.try_upgrade(&hash_a),
+            Err(Ok(ContractError::UpgradeHashMismatch))
+        );
+
+        // At B's ready ledger B executes, emits `upgraded` with B's hash and
+        // clears the proposal.
+        env.ledger().set_sequence_number(b_ready);
+        client.upgrade(&hash_b);
+        let events = env.events().all();
+        let event = events.events().last().unwrap();
+        match &event.body {
+            soroban_sdk::xdr::ContractEventBody::V0(body) => {
+                let topics: soroban_sdk::Vec<Val> = body.topics.clone().try_into_val(&env).unwrap();
+                assert_eq!(topics, vec![&env, symbol_short!("upgraded").into_val(&env)]);
+                let data: Val = body.data.clone().try_into_val(&env).unwrap();
+                let upgraded: BytesN<32> = data.try_into_val(&env).unwrap();
+                assert_eq!(upgraded, hash_b);
+            }
+        }
+        assert_eq!(client.get_pending_upgrade(), None);
+
+        // Nothing is left to execute: neither the replaced A nor B again.
+        assert_eq!(
+            client.try_upgrade(&hash_a),
+            Err(Ok(ContractError::UpgradeNotProposed))
+        );
+        assert_eq!(
+            client.try_upgrade(&hash_b),
+            Err(Ok(ContractError::UpgradeNotProposed))
+        );
+    }
+
+    #[test]
+    fn test_replacing_a_matured_proposal_does_not_inherit_its_timelock() {
+        use soroban_sdk::testutils::Ledger;
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash_a = dummy_hash(&env, 0xA1);
+        let hash_b = dummy_hash(&env, 0xB2);
+
+        let start = env.ledger().sequence();
+        client.propose_upgrade(&hash_a);
+        // A has fully matured...
+        let matured = start + UPGRADE_TIMELOCK_LEDGERS;
+        env.ledger().set_sequence_number(matured);
+        assert!(env.ledger().sequence() >= client.get_pending_upgrade().unwrap().ready_ledger);
+
+        // ...but swapping in B starts B's timelock from now. A matured
+        // proposal cannot be used to slip a different hash past the lock.
+        client.propose_upgrade(&hash_b);
+        let pending = client.get_pending_upgrade().unwrap();
+        assert_eq!(pending.wasm_hash, hash_b);
+        assert_eq!(pending.ready_ledger, matured + UPGRADE_TIMELOCK_LEDGERS);
+        assert_eq!(
+            client.try_upgrade(&hash_b),
+            Err(Ok(ContractError::UpgradeTimelockActive))
+        );
+        assert_eq!(
+            client.try_upgrade(&hash_a),
+            Err(Ok(ContractError::UpgradeHashMismatch))
+        );
+    }
+
+    #[test]
+    fn test_re_proposing_the_same_hash_restarts_its_timelock() {
+        use soroban_sdk::testutils::Ledger;
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash = upload_real_wasm(&env);
+
+        let start = env.ledger().sequence();
+        client.propose_upgrade(&hash);
+        let again = start + UPGRADE_TIMELOCK_LEDGERS - 1;
+        env.ledger().set_sequence_number(again);
+        client.propose_upgrade(&hash);
+        assert_eq!(
+            client.get_pending_upgrade().unwrap().ready_ledger,
+            again + UPGRADE_TIMELOCK_LEDGERS
+        );
+
+        // The first proposal's ready ledger no longer counts.
+        env.ledger()
+            .set_sequence_number(start + UPGRADE_TIMELOCK_LEDGERS);
+        assert_eq!(
+            client.try_upgrade(&hash),
+            Err(Ok(ContractError::UpgradeTimelockActive))
+        );
+        env.ledger()
+            .set_sequence_number(again + UPGRADE_TIMELOCK_LEDGERS);
+        client.upgrade(&hash);
+        assert_eq!(client.get_pending_upgrade(), None);
+    }
+
+    #[test]
+    fn test_cancel_after_replacement_leaves_nothing_executable() {
+        use soroban_sdk::testutils::Ledger;
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash_a = dummy_hash(&env, 0xA1);
+        let hash_b = dummy_hash(&env, 0xB2);
+
+        client.propose_upgrade(&hash_a);
+        client.propose_upgrade(&hash_b);
+        client.cancel_upgrade();
+        assert_eq!(client.get_pending_upgrade(), None);
+
+        // Cancelling the replacement does not bring the original back.
+        let now = env.ledger().sequence();
+        env.ledger()
+            .set_sequence_number(now + UPGRADE_TIMELOCK_LEDGERS);
+        for hash in [&hash_a, &hash_b] {
+            assert_eq!(
+                client.try_upgrade(hash),
+                Err(Ok(ContractError::UpgradeNotProposed))
+            );
+        }
+        assert_eq!(
+            client.try_cancel_upgrade(),
+            Err(Ok(ContractError::UpgradeNotProposed))
+        );
+    }
+
+    #[test]
+    fn test_paused_contract_cannot_replace_a_pending_proposal() {
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash_a = dummy_hash(&env, 0xA1);
+        let hash_b = dummy_hash(&env, 0xB2);
+
+        client.propose_upgrade(&hash_a);
+        let before = client.get_pending_upgrade().unwrap();
+        client.pause();
+        assert_eq!(
+            client.try_propose_upgrade(&hash_b),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        assert_eq!(client.get_pending_upgrade(), Some(before));
+    }
+
+    // -----------------------------------------------------------------------
     // #109: storage migrations are forward-only
     // -----------------------------------------------------------------------
 
