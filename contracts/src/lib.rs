@@ -1330,7 +1330,7 @@ mod tests {
     use soroban_sdk::testutils::{Address as _, Events, Register};
     use soroban_sdk::{vec, IntoVal, TryIntoVal, Val};
 
-    fn setup() -> (Env, Address, Address, Address, Address) {
+    pub(super) fn setup() -> (Env, Address, Address, Address, Address) {
         let env = Env::default();
         env.mock_all_auths();
         let contract = CertChainCredential.register(&env, None, ());
@@ -1349,7 +1349,7 @@ mod tests {
         (env, contract, owner, issuer, student)
     }
 
-    fn dummy_hash(env: &Env, seed: u8) -> BytesN<32> {
+    pub(super) fn dummy_hash(env: &Env, seed: u8) -> BytesN<32> {
         BytesN::from_array(env, &[seed; 32])
     }
 
@@ -3183,7 +3183,8 @@ mod tests {
 
         // Issuer and profile mutations are blocked.
         let other_issuer = Address::generate(&env);
-        let paused_err = soroban_sdk::Error::from_contract_error(ContractError::ContractPaused as u32);
+        let paused_err =
+            soroban_sdk::Error::from_contract_error(ContractError::ContractPaused as u32);
         assert_eq!(
             client.try_authorize_issuer(&other_issuer),
             Err(Ok(paused_err))
@@ -4047,6 +4048,151 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // #318: each field at its cap is accepted and persisted byte-for-byte
+    // -----------------------------------------------------------------------
+
+    /// One `set_issuer_profile` per frame: mock_all_auths rejects a second
+    /// require_auth for the same address within a frame.
+    fn set_profile(
+        env: &Env,
+        contract: &Address,
+        issuer: &Address,
+        name: &String,
+        uri: &String,
+    ) -> Result<(), ContractError> {
+        env.as_contract(contract, || {
+            CertChainCredential::set_issuer_profile(
+                env.clone(),
+                issuer.clone(),
+                name.clone(),
+                uri.clone(),
+            )
+        })
+    }
+
+    fn read_profile(env: &Env, contract: &Address, issuer: &Address) -> Option<IssuerProfile> {
+        env.as_contract(contract, || {
+            CertChainCredential::get_issuer_profile(env.clone(), issuer.clone())
+        })
+    }
+
+    /// `count` copies of `ch` as a contract String.
+    fn repeated(env: &Env, ch: &str, count: usize) -> String {
+        extern crate std;
+        String::from_str(env, &ch.repeat(count))
+    }
+
+    #[test]
+    fn test_issuer_name_at_cap_alone_is_persisted() {
+        let (env, contract, _, issuer, _) = setup();
+        let name = dummy_long_str(&env, MAX_ISSUER_NAME_LEN as usize);
+        let uri = String::from_str(&env, "https://registrar.example");
+
+        assert_eq!(set_profile(&env, &contract, &issuer, &name, &uri), Ok(()));
+
+        let stored = read_profile(&env, &contract, &issuer).unwrap();
+        assert_eq!(stored.name, name);
+        assert_eq!(stored.name.len(), MAX_ISSUER_NAME_LEN);
+        assert_eq!(stored.profile_uri, uri);
+    }
+
+    #[test]
+    fn test_issuer_profile_uri_at_cap_alone_is_persisted() {
+        let (env, contract, _, issuer, _) = setup();
+        let name = String::from_str(&env, "Registrar");
+        let uri = dummy_long_str(&env, MAX_ISSUER_PROFILE_URI_LEN as usize);
+
+        assert_eq!(set_profile(&env, &contract, &issuer, &name, &uri), Ok(()));
+
+        let stored = read_profile(&env, &contract, &issuer).unwrap();
+        assert_eq!(stored.name, name);
+        assert_eq!(stored.profile_uri, uri);
+        assert_eq!(stored.profile_uri.len(), MAX_ISSUER_PROFILE_URI_LEN);
+    }
+
+    #[test]
+    fn test_multibyte_issuer_profile_at_byte_cap_is_persisted() {
+        let (env, contract, _, issuer, _) = setup();
+        // "é" is two UTF-8 bytes, so half the cap in characters is the cap in bytes.
+        let name = repeated(&env, "é", (MAX_ISSUER_NAME_LEN / 2) as usize);
+        let uri = repeated(&env, "é", (MAX_ISSUER_PROFILE_URI_LEN / 2) as usize);
+        assert_eq!(name.len(), MAX_ISSUER_NAME_LEN);
+        assert_eq!(uri.len(), MAX_ISSUER_PROFILE_URI_LEN);
+
+        assert_eq!(set_profile(&env, &contract, &issuer, &name, &uri), Ok(()));
+        let stored = read_profile(&env, &contract, &issuer).unwrap();
+        assert_eq!(stored.name, name);
+        assert_eq!(stored.profile_uri, uri);
+
+        // One more character takes either field over its byte cap, and the
+        // rejected update leaves the stored profile as it was.
+        let name_over = repeated(&env, "é", (MAX_ISSUER_NAME_LEN / 2 + 1) as usize);
+        let uri_over = repeated(&env, "é", (MAX_ISSUER_PROFILE_URI_LEN / 2 + 1) as usize);
+        assert_eq!(
+            set_profile(&env, &contract, &issuer, &name_over, &uri),
+            Err(ContractError::ProfileTooLarge)
+        );
+        assert_eq!(
+            set_profile(&env, &contract, &issuer, &name, &uri_over),
+            Err(ContractError::ProfileTooLarge)
+        );
+        assert_eq!(read_profile(&env, &contract, &issuer).unwrap(), stored);
+    }
+
+    #[test]
+    fn test_issuer_profile_at_cap_round_trips_through_the_client_and_event() {
+        let (env, contract, _, issuer, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let name = dummy_long_str(&env, MAX_ISSUER_NAME_LEN as usize);
+        let uri = dummy_long_str(&env, MAX_ISSUER_PROFILE_URI_LEN as usize);
+
+        client.set_issuer_profile(&issuer, &name, &uri);
+
+        // The `iss_prof` event carries the exact stored values.
+        let events = env.events().all();
+        let event = events.events().last().unwrap();
+        let (event_name, event_uri, updated_at): (String, String, u64) = match &event.body {
+            soroban_sdk::xdr::ContractEventBody::V0(body) => {
+                let data: Val = body.data.clone().try_into_val(&env).unwrap();
+                data.try_into_val(&env).unwrap()
+            }
+        };
+
+        let stored = client.get_issuer_profile(&issuer).unwrap();
+        assert_eq!(stored.name, name);
+        assert_eq!(stored.profile_uri, uri);
+        assert_eq!(event_name, name);
+        assert_eq!(event_uri, uri);
+        assert_eq!(updated_at, stored.updated_at);
+    }
+
+    #[test]
+    fn test_over_cap_update_keeps_the_previous_at_cap_profile() {
+        let (env, contract, _, issuer, _) = setup();
+        let name = dummy_long_str(&env, MAX_ISSUER_NAME_LEN as usize);
+        let uri = dummy_long_str(&env, MAX_ISSUER_PROFILE_URI_LEN as usize);
+        assert_eq!(set_profile(&env, &contract, &issuer, &name, &uri), Ok(()));
+        let before = read_profile(&env, &contract, &issuer).unwrap();
+
+        let over_name = dummy_long_str(&env, (MAX_ISSUER_NAME_LEN + 1) as usize);
+        let over_uri = dummy_long_str(&env, (MAX_ISSUER_PROFILE_URI_LEN + 1) as usize);
+        assert_eq!(
+            set_profile(&env, &contract, &issuer, &over_name, &uri),
+            Err(ContractError::ProfileTooLarge)
+        );
+        assert_eq!(
+            set_profile(&env, &contract, &issuer, &name, &over_uri),
+            Err(ContractError::ProfileTooLarge)
+        );
+        assert_eq!(read_profile(&env, &contract, &issuer).unwrap(), before);
+
+        // Another at-cap value still replaces it.
+        let other = repeated(&env, "b", MAX_ISSUER_NAME_LEN as usize);
+        assert_eq!(set_profile(&env, &contract, &issuer, &other, &uri), Ok(()));
+        assert_eq!(read_profile(&env, &contract, &issuer).unwrap().name, other);
+    }
+
+    // -----------------------------------------------------------------------
     // #108: a second propose_upgrade replaces the first and restarts the lock
     // -----------------------------------------------------------------------
 
@@ -4476,6 +4622,9 @@ mod proptest_invariants {
         let students: std::vec::Vec<Address> =
             (0..N_STUDENTS).map(|_| Address::generate(&env)).collect();
         let call = |f: &dyn Fn() -> ()| env.as_contract(&contract, f);
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let paused_error =
+            soroban_sdk::Error::from_contract_error(ContractError::ContractPaused as u32);
 
         call(&|| CertChainCredential::initialize(env.clone(), owners[0].clone()).unwrap());
         for issuer in issuers.iter().take(3) {
@@ -4684,6 +4833,14 @@ mod proptest_invariants {
                     );
                     paused = false;
                 }
+                // authorize_issuer / revoke_issuer return `()` and panic with
+                // ContractPaused, so the paused case goes through the client.
+                FullOp::AuthorizeIssuer { issuer } if paused => {
+                    prop_assert_eq!(
+                        client.try_authorize_issuer(&issuers[issuer as usize]).err(),
+                        Some(Ok(paused_error))
+                    );
+                }
                 FullOp::AuthorizeIssuer { issuer } => {
                     call(&|| {
                         CertChainCredential::authorize_issuer(
@@ -4692,6 +4849,12 @@ mod proptest_invariants {
                         )
                     });
                     authorized[issuer as usize] = true;
+                }
+                FullOp::RevokeIssuer { issuer } if paused => {
+                    prop_assert_eq!(
+                        client.try_revoke_issuer(&issuers[issuer as usize]).err(),
+                        Some(Ok(paused_error))
+                    );
                 }
                 FullOp::RevokeIssuer { issuer } => {
                     call(&|| {
@@ -4713,8 +4876,9 @@ mod proptest_invariants {
                             String::from_str(&env, "https://issuer.example"),
                         )
                     });
-                    // Profiles are not gated by the pause flag.
-                    let expected = if !authorized[i] {
+                    let expected = if paused {
+                        Err(ContractError::ContractPaused)
+                    } else if !authorized[i] {
                         Err(ContractError::IssuerNotAuthorized)
                     } else if name_len as u32 > MAX_ISSUER_NAME_LEN {
                         Err(ContractError::ProfileTooLarge)
@@ -4728,7 +4892,9 @@ mod proptest_invariants {
                     let result = env.as_contract(&contract, || {
                         CertChainCredential::transfer_owner(env.clone(), owners[to].clone())
                     });
-                    if to == owner {
+                    if paused {
+                        prop_assert_eq!(result, Err(ContractError::ContractPaused));
+                    } else if to == owner {
                         prop_assert_eq!(result, Err(ContractError::SameOwner));
                     } else {
                         prop_assert_eq!(result, Ok(()));
@@ -4738,30 +4904,38 @@ mod proptest_invariants {
                 FullOp::AcceptOwner => {
                     let result = env
                         .as_contract(&contract, || CertChainCredential::accept_owner(env.clone()));
-                    match pending_owner.take() {
-                        None => prop_assert_eq!(result, Err(ContractError::NoPendingOwner)),
-                        Some(next) => {
-                            prop_assert_eq!(result, Ok(()));
-                            owner = next;
+                    if paused {
+                        // The pending owner survives a paused accept.
+                        prop_assert_eq!(result, Err(ContractError::ContractPaused));
+                    } else {
+                        match pending_owner.take() {
+                            None => prop_assert_eq!(result, Err(ContractError::NoPendingOwner)),
+                            Some(next) => {
+                                prop_assert_eq!(result, Ok(()));
+                                owner = next;
+                            }
                         }
                     }
                 }
                 FullOp::ProposeUpgrade { seed } => {
                     let hash = BytesN::from_array(&env, &[seed; 32]);
-                    prop_assert_eq!(
-                        env.as_contract(&contract, || CertChainCredential::propose_upgrade(
-                            env.clone(),
-                            hash.clone()
-                        )),
-                        Ok(())
-                    );
-                    pending_upgrade = Some(hash);
+                    let result = env.as_contract(&contract, || {
+                        CertChainCredential::propose_upgrade(env.clone(), hash.clone())
+                    });
+                    if paused {
+                        prop_assert_eq!(result, Err(ContractError::ContractPaused));
+                    } else {
+                        prop_assert_eq!(result, Ok(()));
+                        pending_upgrade = Some(hash);
+                    }
                 }
                 FullOp::CancelUpgrade => {
                     let result = env.as_contract(&contract, || {
                         CertChainCredential::cancel_upgrade(env.clone())
                     });
-                    if pending_upgrade.take().is_some() {
+                    if paused {
+                        prop_assert_eq!(result, Err(ContractError::ContractPaused));
+                    } else if pending_upgrade.take().is_some() {
                         prop_assert_eq!(result, Ok(()));
                     } else {
                         prop_assert_eq!(result, Err(ContractError::UpgradeNotProposed));
@@ -4776,6 +4950,7 @@ mod proptest_invariants {
                         CertChainCredential::upgrade(env.clone(), hash.clone())
                     });
                     let expected = match (&pending_upgrade, matching) {
+                        _ if paused => ContractError::ContractPaused,
                         (None, _) => ContractError::UpgradeNotProposed,
                         (Some(h), false) if *h != hash => ContractError::UpgradeHashMismatch,
                         // The ledger never advances past the timelock here.
@@ -4786,9 +4961,15 @@ mod proptest_invariants {
                 FullOp::Migrate => {
                     prop_assert_eq!(
                         env.as_contract(&contract, || CertChainCredential::migrate(env.clone())),
-                        Ok(())
+                        if paused {
+                            Err(ContractError::ContractPaused)
+                        } else {
+                            Ok(())
+                        }
                     );
-                    storage_version = 2;
+                    if !paused {
+                        storage_version = 2;
+                    }
                 }
             }
 
@@ -5248,37 +5429,36 @@ mod proptest_invariants {
             2
         );
     }
+}
+
+// Ownership and revocation regression tests. They were appended to
+// `proptest_invariants`, where the `tests` fixtures are not in scope, which
+// stopped the whole test crate from compiling.
+#[cfg(test)]
+mod governance_regressions {
+    use super::tests::{dummy_hash, setup};
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events, Register};
 
     // ── issue #99: two-step ownership transfer happy path ──────────────────
 
     #[test]
     fn test_transfer_owner_happy_path() {
-        let (env, contract, owner, _, _) = setup();
+        let (env, contract, _owner, _, _) = setup();
         let client = CertChainCredentialClient::new(&env, &contract);
         let new_owner = Address::generate(&env);
 
         // Step 1: propose transfer — emits own_xfer
         client.transfer_owner(&new_owner);
+        // `events().all()` holds the last invocation's events only.
+        assert!(!env.events().all().events().is_empty());
         assert_eq!(client.get_pending_owner(), Some(new_owner.clone()));
 
         // Step 2: new owner accepts — emits own_acpt, clears PendingOwner
         client.accept_owner();
+        assert!(!env.events().all().events().is_empty());
         assert_eq!(client.get_owner(), new_owner);
         assert_eq!(client.get_pending_owner(), None);
-
-        // Events: own_xfer then own_acpt
-        let events = env.events().all();
-        let topics: soroban_sdk::Vec<soroban_sdk::Val> = events
-            .iter()
-            .map(|(_, topics, _)| {
-                topics
-                    .iter()
-                    .next()
-                    .unwrap_or_else(|| soroban_sdk::Val::from_void())
-            })
-            .collect();
-        let _ = topics; // event shapes vary; presence of two events is the assertion
-        assert!(events.len() >= 2);
     }
 
     #[test]
@@ -5311,22 +5491,29 @@ mod proptest_invariants {
         let (env, contract, _, issuer, student) = setup();
         let client = CertChainCredentialClient::new(&env, &contract);
         let hash = dummy_hash(&env, 0x20);
-        let token_id = client
-            .issue_credential(&issuer, &student, &hash, &String::from_str(&env, "ipfs://t"))
-            .unwrap();
+        let token_id = client.issue_credential(
+            &student,
+            &issuer,
+            &hash,
+            &String::from_str(&env, "ipfs://t"),
+        );
         assert!(!client.is_revoked(&token_id));
     }
 
     #[test]
     fn test_is_revoked_true_after_revocation() {
-        let (env, contract, owner, issuer, student) = setup();
+        let (env, contract, _, issuer, student) = setup();
         let client = CertChainCredentialClient::new(&env, &contract);
         let hash = dummy_hash(&env, 0x21);
-        let token_id = client
-            .issue_credential(&issuer, &student, &hash, &String::from_str(&env, "ipfs://t"))
-            .unwrap();
+        let token_id = client.issue_credential(
+            &student,
+            &issuer,
+            &hash,
+            &String::from_str(&env, "ipfs://t"),
+        );
         env.as_contract(&contract, || {
-            CertChainCredential::revoke_credential(env.clone(), token_id, owner.clone()).unwrap();
+            // Only the issuing institution may revoke (see revoke_credential).
+            CertChainCredential::revoke_credential(env.clone(), token_id, issuer.clone()).unwrap();
         });
         assert!(client.is_revoked(&token_id));
     }
@@ -5367,5 +5554,132 @@ mod proptest_invariants {
         client.accept_owner();
         assert_eq!(client.get_owner(), new_owner);
         assert_eq!(client.get_pending_owner(), None);
+    }
+
+    // ── issue #321: owner reads across failed and repeated transitions ────
+
+    fn assert_owner_reads(
+        client: &CertChainCredentialClient<'_>,
+        owner: &Address,
+        pending: Option<&Address>,
+    ) {
+        assert_eq!(&client.get_owner(), owner, "get_owner");
+        assert_eq!(
+            client.get_pending_owner(),
+            pending.cloned(),
+            "get_pending_owner"
+        );
+    }
+
+    #[test]
+    fn test_accept_without_pending_owner_fails_and_leaves_reads_unchanged() {
+        let (env, contract, owner, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+
+        assert_eq!(
+            client.try_accept_owner(),
+            Err(Ok(ContractError::NoPendingOwner))
+        );
+        assert_owner_reads(&client, &owner, None);
+    }
+
+    #[test]
+    fn test_transfer_to_current_owner_fails_and_sets_no_pending_owner() {
+        let (env, contract, owner, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+
+        assert_eq!(
+            client.try_transfer_owner(&owner),
+            Err(Ok(ContractError::SameOwner))
+        );
+        assert_owner_reads(&client, &owner, None);
+    }
+
+    #[test]
+    fn test_paused_ownership_transitions_leave_reads_unchanged() {
+        let (env, contract, owner, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let new_owner = Address::generate(&env);
+
+        client.pause();
+        assert_eq!(
+            client.try_transfer_owner(&new_owner),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        assert_owner_reads(&client, &owner, None);
+
+        // A transfer proposed before a pause cannot be accepted during it...
+        client.unpause();
+        client.transfer_owner(&new_owner);
+        client.pause();
+        assert_eq!(
+            client.try_accept_owner(),
+            Err(Ok(ContractError::ContractPaused))
+        );
+        assert_owner_reads(&client, &owner, Some(&new_owner));
+
+        // ...and is still pending afterwards.
+        client.unpause();
+        client.accept_owner();
+        assert_owner_reads(&client, &new_owner, None);
+    }
+
+    #[test]
+    fn test_second_transfer_replaces_the_pending_owner() {
+        let (env, contract, owner, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let first = Address::generate(&env);
+        let second = Address::generate(&env);
+
+        client.transfer_owner(&first);
+        assert_owner_reads(&client, &owner, Some(&first));
+        client.transfer_owner(&second);
+        assert_owner_reads(&client, &owner, Some(&second));
+
+        // Accepting takes the current pending owner's signature, not the first's.
+        client.accept_owner();
+        let auths = env.auths();
+        assert_eq!(auths.len(), 1);
+        assert_eq!(auths[0].0, second);
+        assert_owner_reads(&client, &second, None);
+    }
+
+    #[test]
+    fn test_pending_owner_stays_cleared_after_accept() {
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let new_owner = Address::generate(&env);
+
+        client.transfer_owner(&new_owner);
+        client.accept_owner();
+        assert_owner_reads(&client, &new_owner, None);
+
+        // Nothing is left to accept, and the reads do not change.
+        assert_eq!(
+            client.try_accept_owner(),
+            Err(Ok(ContractError::NoPendingOwner))
+        );
+        assert_owner_reads(&client, &new_owner, None);
+    }
+
+    #[test]
+    fn test_new_owner_authorises_the_next_transfer() {
+        let (env, contract, old_owner, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let new_owner = Address::generate(&env);
+        let third = Address::generate(&env);
+
+        client.transfer_owner(&new_owner);
+        client.accept_owner();
+
+        client.transfer_owner(&third);
+        let auths = env.auths();
+        assert_eq!(auths.len(), 1);
+        assert_eq!(auths[0].0, new_owner);
+        assert_owner_reads(&client, &new_owner, Some(&third));
+
+        // Handing ownership back to the previous owner is an ordinary transfer.
+        client.transfer_owner(&old_owner);
+        assert_owner_reads(&client, &new_owner, Some(&old_owner));
     }
 }

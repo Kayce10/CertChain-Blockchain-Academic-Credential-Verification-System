@@ -116,37 +116,99 @@ function makeRequest(headers: Record<string, string> = {}) {
   });
 }
 
+type CredentialRow = { token_id: number | string; revoked: boolean };
+
+interface FakeSupabaseOptions {
+  /** Initial `ttl_keeper_cursor.last_token_id`. */
+  cursor?: string | null;
+  /** Error returned by the cursor read. */
+  cursorReadError?: { message: string } | null;
+  /** Error returned by every cursor upsert. */
+  cursorWriteError?: { message: string } | null;
+}
+
 /**
- * Installs a Supabase client whose credentials page contains `rows`. The
- * cursor table starts empty, so the keeper reads the first page.
+ * In-memory Supabase client covering the queries the keeper makes: a keyset
+ * page of `credentials` (`order`, `limit`, `gt`), `head` counts, and the
+ * single-row `ttl_keeper_cursor` table, whose value persists across runs
+ * like the real table. token_id is TEXT in the schema, so ordering and `gt`
+ * compare strings, as Postgres does.
  */
-function installSupabase(rows: Array<{ token_id: number; revoked: boolean }>) {
-  const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
-  const upsert = vi.fn().mockResolvedValue({ error: null });
+function installSupabase(rows: CredentialRow[], options: FakeSupabaseOptions = {}) {
+  const state = { cursor: options.cursor ?? null };
+  const table = rows.map((row) => ({ ...row, token_id: String(row.token_id) }));
+  const cursorWrites: Array<string | null> = [];
+  const upsert = vi.fn(async (row: { last_token_id: string | null }) => {
+    if (options.cursorWriteError) return { error: options.cursorWriteError };
+    state.cursor = row.last_token_id;
+    cursorWrites.push(row.last_token_id);
+    return { error: null };
+  });
+  const maybeSingle = vi.fn(async () =>
+    options.cursorReadError
+      ? { data: null, error: options.cursorReadError }
+      : { data: state.cursor == null ? null : { last_token_id: state.cursor }, error: null },
+  );
   const runLogUpsert = vi.fn().mockResolvedValue({ error: null });
-  const from = vi.fn((table: string) => {
-    if (table === 'cron_run_log') {
+
+  function credentialsQuery(head: boolean) {
+    let after: string | null = null;
+    let limit = Number.POSITIVE_INFINITY;
+    const run = () => {
+      const matching = table
+        .filter((row) => after == null || row.token_id > after)
+        .sort((x, y) => (x.token_id < y.token_id ? -1 : x.token_id > y.token_id ? 1 : 0));
+      return head
+        ? { data: null, count: matching.length, error: null }
+        : { data: matching.slice(0, limit), error: null };
+    };
+    const builder = {
+      order: () => builder,
+      limit: (n: number) => {
+        limit = n;
+        return builder;
+      },
+      gt: (_column: string, value: string) => {
+        after = value;
+        return builder;
+      },
+      then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+        Promise.resolve(run()).then(resolve, reject),
+    };
+    return builder;
+  }
+
+  const from = vi.fn((name: string) => {
+    if (name === 'cron_run_log') {
       return { upsert: runLogUpsert };
     }
-    if (table === 'ttl_keeper_cursor') {
+    if (name === 'ttl_keeper_cursor') {
       return {
         select: () => ({ eq: () => ({ maybeSingle }) }),
         upsert,
       };
     }
     return {
-      select: () => ({
-        order: () => ({
-          limit: () =>
-            Object.assign(Promise.resolve({ data: rows, error: null }), {
-              gt: () => Promise.resolve({ data: rows, error: null }),
-            }),
-        }),
-      }),
+      select: (_columns: string, opts?: { head?: boolean }) => credentialsQuery(opts?.head === true),
     };
   });
   mocks.getServiceRoleClient.mockReturnValue({ from });
-  return { from, upsert, runLogUpsert };
+  return { from, upsert, runLogUpsert, state, cursorWrites };
+}
+
+function credentialRows(count: number, firstTokenId = 1): CredentialRow[] {
+  return Array.from({ length: count }, (_, i) => ({ token_id: firstTokenId + i, revoked: false }));
+}
+
+async function runKeeper() {
+  const { GET } = await import('@/app/api/cron/ttl-keeper/route');
+  const res = await GET(makeRequest({ authorization: 'Bearer test-secret' }));
+  return { res, body: await res.json() };
+}
+
+/** Token IDs that reached bump_credential, in call order. */
+function bumpedTokenIds(): string[] {
+  return mocks.contractCall.mock.calls.map((call) => String(call[1]));
 }
 
 describe('TTL keeper cron route', () => {
@@ -303,6 +365,156 @@ describe('TTL keeper cron route', () => {
       status: 'failed',
       summary: { ttlReadFailed: 1, bumpFailed: 0 },
       alert: true,
+    });
+  });
+
+  describe('coverage across runs (#314)', () => {
+    it('visits every credential of a >500 set exactly once per sweep and then wraps', async () => {
+      const rows = credentialRows(1203);
+      const supabase = installSupabase(rows);
+
+      const seen: string[] = [];
+      const summaries: Array<Record<string, unknown>> = [];
+      for (let run = 0; run < 3; run++) {
+        mocks.contractCall.mockClear();
+        const { res, body } = await runKeeper();
+        expect(res.status).toBe(200);
+        summaries.push(body.summary);
+        seen.push(...bumpedTokenIds());
+      }
+
+      expect(summaries.map((s) => s.processedThisRun)).toEqual([500, 500, 203]);
+      expect(summaries.map((s) => s.remainingAfterRun)).toEqual([703, 203, 0]);
+      expect(summaries.map((s) => s.totalInIndex)).toEqual([1203, 1203, 1203]);
+      expect(summaries.map((s) => s.wrapped)).toEqual([false, false, true]);
+      expect(summaries.every((s) => s.cursorHealthy === true && s.budgetExhausted === false)).toBe(true);
+      // Each run starts where the previous one stopped.
+      expect(summaries[1].cursorStart).toBe(summaries[0].cursorEnd);
+      expect(summaries[2].cursorStart).toBe(summaries[1].cursorEnd);
+
+      // Every credential exactly once, none skipped.
+      expect(seen).toHaveLength(rows.length);
+      expect(new Set(seen)).toEqual(new Set(rows.map((r) => String(r.token_id))));
+      // The sweep wrapped: the cursor is cleared and the next run starts over.
+      expect(supabase.state.cursor).toBeNull();
+      mocks.contractCall.mockClear();
+      const { body } = await runKeeper();
+      expect(body.summary.cursorStart).toBeNull();
+      expect(body.summary.processedThisRun).toBe(500);
+    });
+
+    it('wraps immediately when a full page ends exactly at the last credential', async () => {
+      const supabase = installSupabase(credentialRows(500));
+      const { body } = await runKeeper();
+      expect(body.summary).toMatchObject({
+        processedThisRun: 500,
+        remainingAfterRun: 0,
+        wrapped: true,
+      });
+      expect(supabase.cursorWrites).toEqual([null]);
+    });
+
+    it('honours TTL_KEEPER_BATCH_LIMIT for the page size', async () => {
+      process.env.TTL_KEEPER_BATCH_LIMIT = '2';
+      installSupabase(credentialRows(5));
+      const { body } = await runKeeper();
+      expect(body.summary).toMatchObject({
+        processedThisRun: 2,
+        remainingAfterRun: 3,
+        totalInIndex: 5,
+        wrapped: false,
+      });
+    });
+
+    it('stops at the time budget, saves the cursor at the last credential reached and resumes there', async () => {
+      process.env.TTL_KEEPER_TIME_BUDGET_MS = '1000';
+      const supabase = installSupabase(credentialRows(4));
+      // Each TTL read takes 600 ms of wall-clock time.
+      let now = 1_000_000;
+      const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      mocks.getLedgerEntries.mockImplementation(async () => {
+        now += 600;
+        return { entries: [{ liveUntilLedgerSeq: 100 }], latestLedger: 1000 };
+      });
+
+      try {
+        const first = await runKeeper();
+        expect(first.res.status).toBe(200);
+        expect(first.body.summary).toMatchObject({
+          processedThisRun: 2,
+          deferredThisRun: 2,
+          budgetExhausted: true,
+          wrapped: false,
+          cursorEnd: '2',
+          remainingAfterRun: 2,
+        });
+        expect(bumpedTokenIds()).toEqual(['1', '2']);
+        expect(supabase.state.cursor).toBe('2');
+
+        mocks.contractCall.mockClear();
+        const second = await runKeeper();
+        expect(second.body.summary).toMatchObject({ cursorStart: '2', processedThisRun: 2 });
+        expect(bumpedTokenIds()).toEqual(['3', '4']);
+      } finally {
+        dateNow.mockRestore();
+      }
+    });
+
+    it('always makes progress even when the budget is smaller than one credential', async () => {
+      process.env.TTL_KEEPER_TIME_BUDGET_MS = '1';
+      let now = 0;
+      const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => (now += 10));
+      try {
+        installSupabase(credentialRows(3));
+        const { body } = await runKeeper();
+        expect(body.summary.processedThisRun).toBe(1);
+        expect(body.summary.budgetExhausted).toBe(true);
+      } finally {
+        dateNow.mockRestore();
+      }
+    });
+
+    it('reports a cursor that cannot be saved instead of silently re-scanning the first page', async () => {
+      installSupabase(credentialRows(600), {
+        cursorWriteError: { message: 'relation "ttl_keeper_cursor" does not exist' },
+      });
+      const { res, body } = await runKeeper();
+      expect(res.status).toBe(200);
+      expect(body).toMatchObject({ status: 'partial', alert: true });
+      expect(body.summary).toMatchObject({
+        cursorHealthy: false,
+        cursorError: 'relation "ttl_keeper_cursor" does not exist',
+        processedThisRun: 500,
+      });
+      expect(mocks.structuredLog).toHaveBeenCalledWith(
+        'ERROR',
+        'TTL keeper: cursor could not be saved; the sweep will not advance',
+        expect.any(String),
+        expect.objectContaining({ cursorEnd: body.summary.cursorEnd }),
+      );
+    });
+
+    it('reports a cursor that cannot be read', async () => {
+      installSupabase(credentialRows(3), { cursorReadError: { message: 'permission denied' } });
+      const { body } = await runKeeper();
+      expect(body).toMatchObject({ status: 'partial', alert: true });
+      expect(body.summary).toMatchObject({ cursorHealthy: false, cursorError: 'permission denied' });
+    });
+
+    it('orders token IDs as text, like the TEXT column, and still covers every row', async () => {
+      process.env.TTL_KEEPER_BATCH_LIMIT = '2';
+      installSupabase([
+        { token_id: 9, revoked: false },
+        { token_id: 10, revoked: false },
+        { token_id: 100, revoked: false },
+      ]);
+      const seen: string[] = [];
+      for (let run = 0; run < 2; run++) {
+        mocks.contractCall.mockClear();
+        await runKeeper();
+        seen.push(...bumpedTokenIds());
+      }
+      expect(seen).toEqual(['10', '100', '9']);
     });
   });
 
