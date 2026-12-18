@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import type { CsvCredentialRow } from '../src/lib/batchCredentialImport';
+import {
+    MAX_CREDENTIAL_IMPORT_ROWS,
+    type CsvCredentialRow,
+} from '../src/lib/batchCredentialImport';
 import type { BatchIssueOutcome } from '../src/lib/contracts';
 import { Keypair } from '@stellar/stellar-sdk';
 import { createKeypairSigner } from '../src/lib/stellarSigner';
@@ -67,6 +70,22 @@ function stubSupabase(options: { insertError?: unknown } = {}) {
 describe('issueBatchCredentials', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+    });
+
+    it('rejects an oversized row array before any upload or contract call', async () => {
+        const { issueBatchCredentials } = await import('../src/lib/batchCredentialService');
+        const { uploadJSONToIPFS } = await import('../src/lib/ipfs');
+        const { batchIssueCredentialOnStellar } = await import('../src/lib/contracts');
+        const rows = Array.from(
+            { length: MAX_CREDENTIAL_IMPORT_ROWS + 1 },
+            (_, i) => makeRow({ rowNumber: i + 1 }),
+        );
+
+        await expect(issueBatchCredentials(rows, context)).rejects.toThrow(
+            `limit is ${MAX_CREDENTIAL_IMPORT_ROWS}`,
+        );
+        expect(uploadJSONToIPFS).not.toHaveBeenCalled();
+        expect(batchIssueCredentialOnStellar).not.toHaveBeenCalled();
     });
 
     it('issues all valid rows in one chunk and reports success with token IDs', async () => {
