@@ -12,6 +12,14 @@ const ACCOUNT_ERASE_RATE_LIMIT = {
     prefix: 'account-erase',
 } as const;
 
+// Per-account quota, applied after authentication so one account cannot
+// repeatedly trigger erasure work by rotating source IPs.
+const ACCOUNT_ERASE_USER_RATE_LIMIT = {
+    windowSeconds: 3600,
+    maxRequests: 3,
+    prefix: 'account-erase-user',
+} as const;
+
 type ServiceClient = ReturnType<typeof getServiceRoleClient>;
 
 /**
@@ -107,6 +115,15 @@ export async function POST(request: NextRequest) {
         }
 
         const { userId } = authCheck;
+
+        const userRateLimitResponse = await enforceRateLimit(request, {
+            ...ACCOUNT_ERASE_USER_RATE_LIMIT,
+            identifier: userId,
+        });
+        if (userRateLimitResponse) {
+            return userRateLimitResponse;
+        }
+
         const serviceClient = getServiceRoleClient();
 
         // 2. Create an erasure request record.

@@ -213,6 +213,36 @@ describe('POST /api/account/notifications/unsubscribe', () => {
             },
         });
     });
+
+    it('enforces a per-account quota across rotating IPs and returns 429 without mutating', async () => {
+        const { POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
+        const token = createUnsubscribeToken(USER_A);
+
+        // Each request comes from a fresh IP, so only the per-account bucket can trip.
+        for (let i = 0; i < 10; i += 1) {
+            const response = await POST(unsubscribeRequest('POST', { userId: USER_A, token }));
+            expect(response.status).toBe(307);
+        }
+
+        const limited = await POST(unsubscribeRequest('POST', { userId: USER_A, token }));
+        expect(limited.status).toBe(429);
+        expect(limited.headers.get('Retry-After')).toBeTruthy();
+        expect(state.updateCalls).toHaveLength(10);
+    });
+
+    it("does not let one account's quota block a different account", async () => {
+        const { POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
+
+        for (let i = 0; i < 10; i += 1) {
+            await POST(unsubscribeRequest('POST', { userId: USER_A, token: createUnsubscribeToken(USER_A) }));
+        }
+        const limited = await POST(unsubscribeRequest('POST', { userId: USER_A, token: createUnsubscribeToken(USER_A) }));
+        expect(limited.status).toBe(429);
+
+        const response = await POST(unsubscribeRequest('POST', { userId: USER_B, token: createUnsubscribeToken(USER_B) }));
+        expect(response.status).toBe(307);
+        expect(response.headers.get('location')).toContain('unsubscribed=true');
+    });
 });
 
 describe('unsubscribe email flow', () => {

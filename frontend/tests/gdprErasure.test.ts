@@ -553,3 +553,41 @@ describe('POST /api/account/erase — institution membership audit trail', () =>
         expect(details.institution_left_without_members).toBe(true);
     });
 });
+
+describe('POST /api/account/erase — rate limiting', async () => {
+    const { requireAuthenticatedRequest, getServiceRoleClient } = await import('@/lib/serverAuth');
+    const { enforceRateLimit } = await import('@/lib/rateLimit');
+    const { POST } = await import('@/app/api/account/erase/route');
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it('applies a per-account quota keyed on the authenticated user and returns 429 before any erasure work', async () => {
+        vi.mocked(requireAuthenticatedRequest).mockResolvedValue({
+            ok: true,
+            userId: 'user-uuid',
+            user: { id: 'user-uuid', email: 'test@example.com' } as never,
+            accessToken: 'mock-token',
+        });
+        // First call: per-IP limit passes. Second call: per-account limit trips.
+        vi.mocked(enforceRateLimit)
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(new Response(JSON.stringify({ success: false }), {
+                status: 429,
+                headers: { 'Retry-After': '60' },
+            }) as never);
+
+        const req = new Request('http://localhost/api/account/erase', { method: 'POST' });
+        // @ts-expect-error NextRequest vs Request
+        const res = await POST(req);
+
+        expect(res.status).toBe(429);
+        expect(res.headers.get('Retry-After')).toBe('60');
+        expect(enforceRateLimit).toHaveBeenLastCalledWith(
+            expect.anything(),
+            expect.objectContaining({ identifier: 'user-uuid', prefix: 'account-erase-user' }),
+        );
+        expect(getServiceRoleClient).not.toHaveBeenCalled();
+    });
+});
