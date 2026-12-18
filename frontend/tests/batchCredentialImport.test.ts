@@ -4,6 +4,8 @@ import {
     chunkRows,
     CSV_TEMPLATE_COLUMNS,
     KNOWN_CREDENTIAL_TYPES,
+    MAX_CREDENTIAL_IMPORT_BYTES,
+    MAX_CREDENTIAL_IMPORT_ROWS,
     parseCredentialCsv,
     validateCsvRow,
     validateCsvRows,
@@ -61,6 +63,34 @@ describe('parseCredentialCsv', () => {
         const { rows, parseErrors } = parseCredentialCsv(text);
         expect(rows).toEqual([]);
         expect(parseErrors).toEqual([]);
+    });
+
+    it('rejects CSV payloads over the row limit', () => {
+        const values = [
+            validRow.studentName,
+            validRow.studentWalletAddress,
+            validRow.studentEmail ?? '',
+            validRow.credentialType,
+            validRow.degree,
+            validRow.major ?? '',
+            validRow.gpa ?? '',
+            validRow.issueDate,
+            validRow.evidenceUrl ?? '',
+        ];
+        const text = toCsvText(
+            [...CSV_TEMPLATE_COLUMNS],
+            Array.from({ length: MAX_CREDENTIAL_IMPORT_ROWS + 1 }, () => values),
+        );
+
+        const { parseErrors } = parseCredentialCsv(text);
+
+        expect(parseErrors.join(' ')).toContain(`limit is ${MAX_CREDENTIAL_IMPORT_ROWS}`);
+    });
+
+    it('rejects CSV payloads over the byte limit', () => {
+        const { parseErrors } = parseCredentialCsv('x'.repeat(MAX_CREDENTIAL_IMPORT_BYTES + 1));
+
+        expect(parseErrors.join(' ')).toContain(`limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes`);
     });
 
     it('lowercases credentialType and trims whitespace on every field', () => {
