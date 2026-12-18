@@ -161,6 +161,70 @@ describe('issueBatchCredentials', () => {
         expect(describeBatchRowError).toHaveBeenCalledWith(3);
     });
 
+    it('reports duplicate rows and previously issued rows with per-row feedback', async () => {
+        const { supabase } = await import('../src/lib/supabase');
+        const { batchIssueCredentialOnStellar, describeBatchRowError } = await import('../src/lib/contracts');
+        const { issueBatchCredentials } = await import('../src/lib/batchCredentialService');
+
+        const { fromMock } = stubSupabase();
+        vi.mocked(supabase.from).mockImplementation(fromMock as never);
+        vi.mocked(describeBatchRowError)
+            .mockReturnValueOnce(
+                'A credential with this exact hash already exists (duplicate in this file or already issued).',
+            )
+            .mockReturnValueOnce(
+                'A credential with this exact hash already exists (duplicate in this file or already issued).',
+            );
+        vi.mocked(batchIssueCredentialOnStellar)
+            .mockResolvedValueOnce({
+                transactionHash: 'tx-duplicate',
+                results: [
+                    { index: 0, success: true, tokenId: '1', errorCode: null },
+                    { index: 1, success: false, tokenId: null, errorCode: 3 },
+                ],
+            })
+            .mockResolvedValueOnce({
+                transactionHash: 'tx-replay',
+                results: [{ index: 0, success: false, tokenId: null, errorCode: 3 }],
+            });
+
+        const row = makeRow({ rowNumber: 1 });
+        const sameFileSummary = await issueBatchCredentials(
+            [row, { ...row, rowNumber: 2 }],
+            context,
+        );
+
+        expect(sameFileSummary.succeeded).toBe(1);
+        expect(sameFileSummary.failed).toBe(1);
+        expect(sameFileSummary.rows.find((report) => report.rowNumber === 1)).toMatchObject({
+            status: 'success',
+            tokenId: '1',
+        });
+        expect(sameFileSummary.rows.find((report) => report.rowNumber === 2)).toMatchObject({
+            status: 'failed',
+            errorMessage:
+                'A credential with this exact hash already exists (duplicate in this file or already issued).',
+        });
+        expect(
+            (batchIssueCredentialOnStellar as ReturnType<typeof vi.fn>).mock.calls[0][0][0]
+                .credentialHash,
+        ).toBe(
+            (batchIssueCredentialOnStellar as ReturnType<typeof vi.fn>).mock.calls[0][0][1]
+                .credentialHash,
+        );
+
+        const repeatedSubmission = await issueBatchCredentials([row], context);
+        expect(repeatedSubmission.succeeded).toBe(0);
+        expect(repeatedSubmission.failed).toBe(1);
+        expect(repeatedSubmission.rows[0]).toMatchObject({
+            rowNumber: 1,
+            status: 'failed',
+            errorMessage:
+                'A credential with this exact hash already exists (duplicate in this file or already issued).',
+        });
+        expect(batchIssueCredentialOnStellar).toHaveBeenCalledTimes(2);
+    });
+
     it('stops after a whole-chunk failure and reports untried rows as remainingRows', async () => {
         const { supabase } = await import('../src/lib/supabase');
         const { batchIssueCredentialOnStellar } = await import('../src/lib/contracts');
