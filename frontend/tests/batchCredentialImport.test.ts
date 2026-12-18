@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
     buildCsvTemplateString,
     chunkRows,
+    createInFlightGuard,
     CSV_TEMPLATE_COLUMNS,
     KNOWN_CREDENTIAL_TYPES,
     MAX_CREDENTIAL_IMPORT_BYTES,
@@ -11,6 +12,33 @@ import {
     validateCsvRows,
     type CsvCredentialRow,
 } from '../src/lib/batchCredentialImport';
+
+describe('createInFlightGuard', () => {
+    it('lets only one caller in while a submission is in flight (double-click)', () => {
+        const guard = createInFlightGuard();
+
+        // Two clicks before any re-render: only the first starts a batch.
+        expect(guard.acquire()).toBe(true);
+        expect(guard.acquire()).toBe(false);
+        expect(guard.acquire()).toBe(false);
+    });
+
+    it('admits a new submission (e.g. retry remaining) once the previous one releases', () => {
+        const guard = createInFlightGuard();
+
+        expect(guard.acquire()).toBe(true);
+        guard.release();
+        expect(guard.acquire()).toBe(true);
+    });
+
+    it('keeps guarding if the in-flight submission never releases', () => {
+        const guard = createInFlightGuard();
+
+        expect(guard.acquire()).toBe(true);
+        // No release yet: a second submission must not start.
+        expect(guard.acquire()).toBe(false);
+    });
+});
 
 const validRow: CsvCredentialRow = {
     rowNumber: 1,

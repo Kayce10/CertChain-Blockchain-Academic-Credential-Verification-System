@@ -180,6 +180,27 @@ export function chunkRows<T>(rows: T[], chunkSize: number = MAX_BATCH_CHUNK_SIZE
     return chunks;
 }
 
+/**
+ * A synchronous single-flight latch for batch submission. React state
+ * (`isBusy`) is only visible after a re-render, so a second click that lands
+ * before that re-render would still pass a state check. Holding a latch
+ * outside React state closes that window: `acquire()` is true for exactly one
+ * caller until `release()` is called.
+ */
+export function createInFlightGuard() {
+    let held = false;
+    return {
+        acquire(): boolean {
+            if (held) return false;
+            held = true;
+            return true;
+        },
+        release(): void {
+            held = false;
+        },
+    };
+}
+
 export function buildCsvTemplateString(): string {
     const header = CSV_TEMPLATE_COLUMNS.join(',');
     const example = [

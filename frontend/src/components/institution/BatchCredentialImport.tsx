@@ -12,6 +12,7 @@ import {
     MAX_BATCH_CHUNK_SIZE,
     MAX_CREDENTIAL_IMPORT_BYTES,
     MAX_CREDENTIAL_IMPORT_ROWS,
+    createInFlightGuard,
     type CsvCredentialRow,
     type CsvRowValidation,
 } from '@/lib/batchCredentialImport';
@@ -61,6 +62,9 @@ export function BatchCredentialImport({
     const [progress, setProgress] = useState<BatchIssuanceProgress | null>(null);
     const [summary, setSummary] = useState<BatchIssuanceSummary | null>(null);
     const [isBusy, setIsBusy] = useState(false);
+    // Synchronous latch: `isBusy` is stale until the next render, so a
+    // double-click could otherwise start two batch submissions.
+    const [issueGuard] = useState(createInFlightGuard);
 
     const validRows = useMemo(
         () => validations.filter((v) => v.errors.length === 0).map((v) => v.row),
@@ -125,6 +129,9 @@ export function BatchCredentialImport({
         if (rows.length === 0) {
             return;
         }
+        if (!issueGuard.acquire()) {
+            return;
+        }
 
         setIsBusy(true);
         setPhase('issuing');
@@ -161,6 +168,7 @@ export function BatchCredentialImport({
             );
             setPhase('preview');
         } finally {
+            issueGuard.release();
             setIsBusy(false);
         }
     };
