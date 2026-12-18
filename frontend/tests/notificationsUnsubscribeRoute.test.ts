@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetRateLimitStore } from '@/lib/rateLimit';
 
 /* ── Hoisted mocks ──────────────────────────────────────────────────────── */
@@ -19,6 +19,8 @@ vi.mock('../src/lib/debug', () => ({
 }));
 
 import { createUnsubscribeToken } from '../src/lib/notificationUnsubscribe';
+import { buildCredentialIssuedEmail } from '../src/lib/emailTemplates';
+import { sendEmail } from '../src/lib/email';
 
 const USER_A = '11111111-1111-1111-1111-111111111111';
 const USER_B = '22222222-2222-2222-2222-222222222222';
@@ -74,6 +76,14 @@ function unsubscribeRequest(
     });
 }
 
+function emailLinkRequest(method: 'GET' | 'POST', url: URL): NextRequest {
+    ipCounter += 1;
+    return new NextRequest(url, {
+        method,
+        headers: { 'x-forwarded-for': `203.0.113.${ipCounter % 250}` },
+    });
+}
+
 beforeEach(() => {
     process.env.VERIFICATION_LOG_HASH_SECRET = 'test-unsubscribe-secret';
     resetRateLimitStore();
@@ -88,6 +98,17 @@ beforeEach(() => {
     };
 
     mockGetServiceRoleClient.mockReturnValue(buildSupabaseMock());
+});
+
+const originalResendApiKey = process.env.RESEND_API_KEY;
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+    if (originalResendApiKey === undefined) {
+        delete process.env.RESEND_API_KEY;
+    } else {
+        process.env.RESEND_API_KEY = originalResendApiKey;
+    }
 });
 
 describe('GET /api/account/notifications/unsubscribe', () => {
@@ -178,5 +199,64 @@ describe('POST /api/account/notifications/unsubscribe', () => {
                 },
             },
         });
+    });
+});
+
+describe('unsubscribe email flow', () => {
+    it('uses the emailed tokenized link to unsubscribe and rejects a tampered link', async () => {
+        const mockMailDelivery = vi.fn().mockResolvedValue({ ok: true });
+        vi.stubGlobal('fetch', mockMailDelivery);
+        process.env.RESEND_API_KEY = 'test-resend-key';
+
+        const html = buildCredentialIssuedEmail(
+            'Jane Doe',
+            'Test University',
+            'https://credentials.example/verify/1',
+            USER_A,
+        );
+        expect(await sendEmail({ to: 'jane@example.edu', subject: 'Credential issued', html })).toBe(
+            true,
+        );
+        expect(mockMailDelivery).toHaveBeenCalledOnce();
+
+        const delivery = JSON.parse(
+            String(mockMailDelivery.mock.calls[0]?.[1]?.body),
+        ) as { html: string };
+        const href = delivery.html.match(
+            /<a href="([^"]*\/api\/account\/notifications\/unsubscribe\?[^"]+)">Manage your notification preferences<\/a>/,
+        )?.[1];
+        expect(href).toBeDefined();
+        if (!href) throw new Error('Email did not contain an unsubscribe link');
+
+        const unsubscribeUrl = new URL(href);
+        expect(unsubscribeUrl.searchParams.get('userId')).toBe(USER_A);
+        expect(unsubscribeUrl.searchParams.get('token')).toBeTruthy();
+
+        const { GET, POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
+        const confirmation = await GET(emailLinkRequest('GET', unsubscribeUrl));
+        expect(confirmation.status).toBe(200);
+        expect(state.updateCalls).toHaveLength(0);
+
+        const response = await POST(emailLinkRequest('POST', unsubscribeUrl));
+        expect(response.status).toBe(307);
+        expect(response.headers.get('location')).toContain('unsubscribed=true');
+        expect(state.updateCalls).toHaveLength(1);
+        expect(state.updateCalls[0]?.userId).toBe(USER_A);
+        expect(state.updateCalls[0]?.prefs).toMatchObject({
+            notification_preferences: {
+                email_issued: false,
+                email_revoked: false,
+                email_verified: false,
+            },
+        });
+
+        const tamperedUrl = new URL(unsubscribeUrl);
+        tamperedUrl.searchParams.set(
+            'token',
+            `${tamperedUrl.searchParams.get('token')}tampered`,
+        );
+        const rejected = await POST(emailLinkRequest('POST', tamperedUrl));
+        expect(rejected.status).toBe(401);
+        expect(state.updateCalls).toHaveLength(1);
     });
 });
