@@ -79,10 +79,11 @@ describe('GET /api/issuers — route handler', async () => {
         expect(body.success).toBe(true);
         expect(body.issuers).toHaveLength(2);
         expect(body.issuers[0].name).toBe('State University');
-        expect(body.issuers[0].verified_at).toBe('2025-01-15T10:00:00Z');
+        expect(body.issuers[0].created_at).toBe('2025-01-15T10:00:00Z');
+        expect(body.issuers[0]).not.toHaveProperty('verified_at');
     });
 
-    it('maps created_at to verified_at and omits email', async () => {
+    it('exposes created_at (not verified_at) and omits email', async () => {
         vi.mocked(createClient).mockReturnValue({
             from: vi.fn().mockReturnValue({
                 select: vi.fn().mockReturnThis(),
@@ -97,9 +98,9 @@ describe('GET /api/issuers — route handler', async () => {
         const body = await res.json();
 
         const issuer = body.issuers[0];
-        expect(issuer).toHaveProperty('verified_at');
+        expect(issuer).toHaveProperty('created_at', '2025-01-15T10:00:00Z');
+        expect(issuer).not.toHaveProperty('verified_at');    // no verification timestamp is stored
         expect(issuer).not.toHaveProperty('email');          // PII must not be exposed
-        expect(issuer).not.toHaveProperty('created_at');     // remapped to verified_at
     });
 
     it('returns 503 when Supabase config is missing', async () => {
