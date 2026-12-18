@@ -316,6 +316,7 @@ function makeFakeSupabase(responses: {
     rows: { data: unknown[] | null; error: unknown };
 }) {
     const updateCalls: Array<{ values: unknown; id: string }> = [];
+    const orCalls: string[] = [];
     let selectCallIndex = 0;
 
     function chainable(result: { data: unknown; error: unknown }) {
@@ -332,6 +333,10 @@ function makeFakeSupabase(responses: {
             },
             lt: () => chain,
             in: () => chain,
+            or: (filter: string) => {
+                orCalls.push(filter);
+                return chain;
+            },
             limit: () => Promise.resolve(result),
             update: (values: unknown) => {
                 chain.__pendingUpdate = values;
@@ -350,7 +355,11 @@ function makeFakeSupabase(responses: {
         return chainable({ data: null, error: null });
     });
 
-    return { from, updateCalls } as unknown as { from: typeof from; updateCalls: typeof updateCalls };
+    return { from, updateCalls, orCalls } as unknown as {
+        from: typeof from;
+        updateCalls: typeof updateCalls;
+        orCalls: string[];
+    };
 }
 
 describe('runPinKeeperSweep (Supabase orchestration)', () => {
@@ -415,6 +424,21 @@ describe('runPinKeeperSweep (Supabase orchestration)', () => {
         expect(supabase.updateCalls.map((c) => c.id).sort()).toEqual(['pin-1', 'pin-2']);
         const pinataUpdate = supabase.updateCalls.find((c) => c.id === 'pin-1')!.values as Record<string, unknown>;
         expect(pinataUpdate.status).toBe('pinned');
+    });
+
+    it('skips unresolved rows still inside the retry cooldown, so failing rows back off instead of being re-selected every pass', async () => {
+        const supabase = makeFakeSupabase({
+            unresolvedIds: { data: [], error: null },
+            staleIds: { data: [], error: null },
+            rows: { data: [], error: null },
+        });
+
+        await runPinKeeperSweep(supabase as any, { deps: makeDeps(), retryCooldownMinutes: 60 });
+
+        // FIXED_NOW - 60 minutes = 2026-05-31T23:00:00.000Z
+        expect(supabase.orCalls).toEqual([
+            'last_checked_at.is.null,last_checked_at.lt.2026-05-31T23:00:00.000Z',
+        ]);
     });
 
     it('deduplicates a credential that is due from both the unresolved and stale queries', async () => {

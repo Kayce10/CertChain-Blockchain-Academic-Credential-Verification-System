@@ -311,6 +311,12 @@ export async function runPinKeeperSweepPure(
 
 const DEFAULT_BATCH_SIZE = 25;
 const STALE_PINNED_RECHECK_HOURS = 24;
+/**
+ * Minimum gap between re-attempts of an unresolved (pending/failed/not_configured)
+ * row. Without this, a permanently failing row is re-selected on every pass and
+ * keeps consuming provider API quota and batch slots that healthy rows need.
+ */
+const UNRESOLVED_RETRY_COOLDOWN_MINUTES = 60;
 
 interface CredentialPinRow {
     id: string;
@@ -350,12 +356,19 @@ function toCandidate(row: CredentialPinRow): PinCandidate {
  */
 export async function runPinKeeperSweep(
     supabase: SupabaseClient,
-    options: { batchSize?: number; staleAfterHours?: number; deps?: PinKeeperDeps } = {},
+    options: {
+        batchSize?: number;
+        staleAfterHours?: number;
+        retryCooldownMinutes?: number;
+        deps?: PinKeeperDeps;
+    } = {},
 ): Promise<PinSweepSummary> {
     const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     const staleAfterHours = options.staleAfterHours ?? STALE_PINNED_RECHECK_HOURS;
+    const retryCooldownMinutes = options.retryCooldownMinutes ?? UNRESOLVED_RETRY_COOLDOWN_MINUTES;
     const deps = options.deps ?? defaultPinKeeperDeps;
     const staleCutoffIso = new Date(deps.now().getTime() - staleAfterHours * 60 * 60 * 1000).toISOString();
+    const retryCutoffIso = new Date(deps.now().getTime() - retryCooldownMinutes * 60 * 1000).toISOString();
 
     const [{ data: unresolvedRows, error: unresolvedError }, { data: staleRows, error: staleError }] =
         await Promise.all([
@@ -363,6 +376,7 @@ export async function runPinKeeperSweep(
                 .from('credential_pins')
                 .select('credential_id')
                 .not('status', 'in', '(pinned,erased)')
+                .or(`last_checked_at.is.null,last_checked_at.lt.${retryCutoffIso}`)
                 .limit(batchSize),
             supabase
                 .from('credential_pins')
