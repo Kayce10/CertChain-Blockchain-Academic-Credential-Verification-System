@@ -146,6 +146,7 @@ export async function POST(request: NextRequest) {
                 previousWalletAddress: institution.wallet_address ?? null,
                 newWalletAddress: normalizedWallet,
                 verificationReset: true,
+                verificationResetReason: 'wallet_link_changed',
             },
         });
 

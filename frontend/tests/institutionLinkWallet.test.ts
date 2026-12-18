@@ -190,6 +190,9 @@ describe('POST /api/institution/link-wallet — audit event', () => {
         expect((state.auditInserted?.details as Record<string, unknown>)?.verificationReset).toBe(
             true,
         );
+        expect(
+            (state.auditInserted?.details as Record<string, unknown>)?.verificationResetReason,
+        ).toBe('wallet_link_changed');
     });
 
     it('does not write an audit log when confirmation is missing', async () => {
