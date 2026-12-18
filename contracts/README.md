@@ -80,10 +80,22 @@ contracts/
 
 ```bash
 cd contracts
-cargo build --target wasm32v1-none --release
+make build        # stellar contract build + optimize; needs stellar-cli 25.2+
+make wasm-path    # prints the artifact path
 ```
 
-**Output**: `target/wasm32v1-none/release/acredia_stellar.wasm`
+**Output**: `target/wasm32v1-none/release/certchain_stellar.wasm`. The Makefile derives
+this name from the crate name in `Cargo.toml`, and `make check-wasm` fails if the file is
+missing, so deploy targets never point at a stale artifact. soroban-sdk 29 refuses a plain
+`cargo build` for wasm; build through the Stellar CLI.
+
+### Storage versions (forward compatibility)
+
+`migrate` only moves storage forward. State stamped with a version newer than this binary's
+`CURRENT_STORAGE_VERSION` is refused with `UnsupportedStorageVersion` (#18): nothing is
+rewritten and no `migrated` event is emitted. Reads keep working, so a rollback to an older
+binary can still serve data, but it will not migrate. Migrating at the current version is a
+no-op.
 
 ### Run Tests
 
@@ -124,7 +136,7 @@ cargo build --target wasm32v1-none --release
 
 ```bash
 soroban contract deploy \
-  --wasm target/wasm32v1-none/release/acredia_stellar.wasm \
+  --wasm target/wasm32v1-none/release/certchain_stellar.wasm \
   --source admin \
   --network testnet
 ```
@@ -199,7 +211,7 @@ cargo build --target wasm32v1-none --release
 
 # Deploy to Stellar Mainnet
 soroban contract deploy \
-  --wasm target/wasm32v1-none/release/acredia_stellar.wasm \
+  --wasm target/wasm32v1-none/release/certchain_stellar.wasm \
   --source admin \
   --network public
 ```

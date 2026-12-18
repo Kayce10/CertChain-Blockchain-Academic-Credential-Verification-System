@@ -335,7 +335,7 @@ jobs:
       - name: Build optimized WASM
         run: |
           cargo build --release --target wasm32v1-none
-          stellar contract optimize --wasm target/wasm32v1-none/release/acredia_stellar.wasm --optimize=false
+          stellar contract optimize --wasm target/wasm32v1-none/release/certchain_stellar.wasm --optimize=false
 
       - name: Generate and fund ephemeral testnet deployer
         id: deployer
@@ -353,7 +353,7 @@ jobs:
         run: |
           set -euo pipefail
           OUTPUT=$(stellar contract deploy \
-            --wasm target/wasm32v1-none/release/acredia_stellar.wasm \
+            --wasm target/wasm32v1-none/release/certchain_stellar.wasm \
             --network testnet \
             --source smoke-deployer \
             --optimize=false)

@@ -47,7 +47,7 @@ cd contracts
 make build
 
 stellar contract deploy \
-  --wasm target/wasm32v1-none/release/acredia_stellar.wasm \
+  --wasm target/wasm32v1-none/release/certchain_stellar.wasm \
   --source local-deployer --network local
 
 # Initialize with the deployed contract id and the owner address, then invoke

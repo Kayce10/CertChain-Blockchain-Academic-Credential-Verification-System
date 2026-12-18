@@ -650,6 +650,11 @@ impl CertChainCredential {
         name: String,
         profile_uri: String,
     ) -> Result<(), ContractError> {
+        // #323: report the uninitialized state itself, not a misleading
+        // IssuerNotAuthorized / CredentialNotFound.
+        if !is_initialized(&env) {
+            return Err(ContractError::NotInitialized);
+        }
         issuer.require_auth();
 
         if contract_is_paused(&env) {
@@ -706,6 +711,11 @@ impl CertChainCredential {
         credential_hash: BytesN<32>,
         ipfs_uri: String,
     ) -> Result<u64, ContractError> {
+        // #323: report the uninitialized state itself, not a misleading
+        // IssuerNotAuthorized / CredentialNotFound.
+        if !is_initialized(&env) {
+            return Err(ContractError::NotInitialized);
+        }
         issuer.require_auth();
 
         if contract_is_paused(&env) {
@@ -797,6 +807,11 @@ impl CertChainCredential {
         issuer: Address,
         credentials: Vec<BatchCredentialInput>,
     ) -> Result<Vec<BatchIssueResult>, ContractError> {
+        // #323: report the uninitialized state itself, not a misleading
+        // IssuerNotAuthorized / CredentialNotFound.
+        if !is_initialized(&env) {
+            return Err(ContractError::NotInitialized);
+        }
         issuer.require_auth();
 
         if contract_is_paused(&env) {
@@ -940,6 +955,11 @@ impl CertChainCredential {
         token_id: u64,
         issuer: Address,
     ) -> Result<(), ContractError> {
+        // #323: report the uninitialized state itself, not a misleading
+        // IssuerNotAuthorized / CredentialNotFound.
+        if !is_initialized(&env) {
+            return Err(ContractError::NotInitialized);
+        }
         issuer.require_auth();
 
         if contract_is_paused(&env) {
@@ -3614,6 +3634,79 @@ mod tests {
         assert_eq!(not_initialized_error().get_code(), 7);
     }
 
+    // #323: the issuer- and credential-facing entrypoints also report
+    // NotInitialized instead of a misleading authorization or lookup error.
+    #[test]
+    fn test_uninitialized_issuer_entrypoints_return_not_initialized() {
+        let env = Env::default();
+        let client = uninitialized_client(&env);
+        let student = Address::generate(&env);
+        let issuer = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[9; 32]);
+        let uri = String::from_str(&env, "ipfs://x");
+        let expected = Some(Ok(ContractError::NotInitialized));
+
+        assert_eq!(
+            client
+                .try_issue_credential(&student, &issuer, &hash, &uri)
+                .err(),
+            expected
+        );
+        let rows = soroban_sdk::vec![
+            &env,
+            BatchCredentialInput {
+                student: student.clone(),
+                credential_hash: hash.clone(),
+                ipfs_uri: uri.clone(),
+            }
+        ];
+        assert_eq!(
+            client.try_batch_issue_credential(&issuer, &rows).err(),
+            expected
+        );
+        assert_eq!(
+            client.try_set_issuer_profile(&issuer, &uri, &uri).err(),
+            expected
+        );
+        assert_eq!(client.try_revoke_credential(&1, &issuer).err(), expected);
+    }
+
+    /// Read-only queries before `initialize` have defined, non-failing
+    /// answers: there is no data yet, so they report its absence.
+    #[test]
+    fn test_uninitialized_reads_return_empty_defaults() {
+        let env = Env::default();
+        let client = uninitialized_client(&env);
+        let someone = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[9; 32]);
+
+        assert_eq!(client.verify_credential(&hash), None);
+        assert!(!client.is_revoked(&1));
+        assert!(!client.is_paused());
+        assert_eq!(client.get_pending_upgrade(), None);
+        assert_eq!(client.get_issuer_profile(&someone), None);
+        assert_eq!(client.get_credentials_by_student(&someone).len(), 0);
+        assert_eq!(
+            client.try_get_credential(&1),
+            Err(Ok(ContractError::CredentialNotFound))
+        );
+    }
+
+    #[test]
+    fn test_initialized_issuer_entrypoints_unchanged() {
+        let (env, contract, _, issuer, student) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let token = client.issue_credential(
+            &student,
+            &issuer,
+            &BytesN::from_array(&env, &[7; 32]),
+            &String::from_str(&env, "ipfs://ok"),
+        );
+        assert_eq!(token, 1);
+        client.revoke_credential(&token, &issuer);
+        assert!(client.is_revoked(&token));
+    }
+
     #[test]
     fn test_initialized_contract_does_not_report_not_initialized() {
         let (env, contract, owner, _, _) = setup();
@@ -4317,6 +4410,88 @@ mod tests {
             client.migrate();
             assert_eq!(client.get_storage_version(), CURRENT_STORAGE_VERSION);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // #320: forward-compat policy for storage versions above this binary's
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_any_future_storage_version_is_refused_without_side_effects() {
+        for future in [
+            CURRENT_STORAGE_VERSION + 1,
+            CURRENT_STORAGE_VERSION + 7,
+            u32::MAX,
+        ] {
+            let (env, contract, _, _, _) = setup();
+            let client = CertChainCredentialClient::new(&env, &contract);
+            env.as_contract(&contract, || {
+                env.storage()
+                    .instance()
+                    .set(&DataKey::StorageVersion, &future);
+            });
+
+            assert_eq!(
+                client.try_migrate(),
+                Err(Ok(ContractError::UnsupportedStorageVersion)),
+                "version {future}"
+            );
+            // Deterministic: refusing again gives the same answer, the
+            // stored version is never rewritten and no `migrated` event fires.
+            assert_eq!(
+                client.try_migrate(),
+                Err(Ok(ContractError::UnsupportedStorageVersion))
+            );
+            assert_eq!(client.get_storage_version(), future);
+            let migrated = env
+                .events()
+                .all()
+                .events()
+                .iter()
+                .any(|event| match &event.body {
+                    soroban_sdk::xdr::ContractEventBody::V0(body) => {
+                        let topics: soroban_sdk::Vec<Val> =
+                            body.topics.clone().try_into_val(&env).unwrap();
+                        let first: Option<Result<Symbol, _>> =
+                            topics.first().map(|topic| topic.try_into_val(&env));
+                        matches!(first, Some(Ok(sym)) if sym == symbol_short!("migrated"))
+                    }
+                });
+            assert!(!migrated, "version {future} emitted a migration event");
+        }
+    }
+
+    #[test]
+    fn test_future_storage_version_does_not_block_reads() {
+        let (env, contract, _, issuer, student) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        let hash = BytesN::from_array(&env, &[3; 32]);
+        let token = client.issue_credential(
+            &student,
+            &issuer,
+            &hash,
+            &String::from_str(&env, "ipfs://v"),
+        );
+        env.as_contract(&contract, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::StorageVersion, &(CURRENT_STORAGE_VERSION + 1));
+        });
+        // Only `migrate` enforces the version; existing data stays readable.
+        assert_eq!(client.get_credential(&token).token_id, token);
+        assert!(client.verify_credential(&hash).is_some());
+    }
+
+    #[test]
+    fn test_migrating_at_current_version_is_a_silent_no_op() {
+        let (env, contract, _, _, _) = setup();
+        let client = CertChainCredentialClient::new(&env, &contract);
+        client.migrate();
+        assert_eq!(client.get_storage_version(), CURRENT_STORAGE_VERSION);
+        // Second call: already current, no event.
+        client.migrate();
+        assert!(env.events().all().events().is_empty());
+        assert_eq!(client.get_storage_version(), CURRENT_STORAGE_VERSION);
     }
 } // end mod tests
 

@@ -58,6 +58,14 @@ contract governance.
       |---|---|
       | `<git sha>` | `<sha256 from wasm.sha256>` |
 
+### Post-deploy smoke check
+
+- [ ] Right after deploy + initialize, run
+      `make post-deploy CONTRACT_ID=<C...> NETWORK=mainnet EXPECTED_OWNER=<G...>`.
+      It reads `get_contract_info`, `get_owner` and `is_paused` and exits non-zero if the
+      contract is not CertChain, has an unexpected version, is uninitialized, has a different
+      owner, or is paused (`EXPECTED_PAUSED=true` when that is intended).
+
 ## 4. TTL / archival-keeper strategy
 
 Soroban persistent entries expire and become inaccessible (archived) unless their TTL is
