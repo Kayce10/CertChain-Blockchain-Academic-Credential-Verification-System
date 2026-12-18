@@ -62,16 +62,23 @@ function withCors(response: NextResponse): NextResponse {
     return response;
 }
 
+// Error, mismatch and unavailable states are never cached by CDNs or browsers:
+// a transient failure must not be replayed to later verifiers. Only verified
+// results are cacheable (see the success path below).
+const NO_STORE = 'no-store';
+
 function verificationErrorResponse(
     code: VerificationErrorCode,
     error: string,
     status: number,
     headers?: HeadersInit,
 ): NextResponse {
-    return withCors(NextResponse.json(
+    const response = withCors(NextResponse.json(
         { success: false, code, error },
         { status, headers },
     ));
+    response.headers.set('Cache-Control', NO_STORE);
+    return response;
 }
 
 const VERIFY_RATE_LIMIT = {
@@ -530,12 +537,16 @@ export async function GET(
 
         const credentialData = credentialRecord.metadata?.credentialData ?? {};
 
-        // HTTP Cache-Control: CDN/browsers may cache this public response for the
-        // same duration as the revocation TTL — ensuring a revocation event
+        // HTTP Cache-Control: only a VERIFIED result may be cached by CDNs/browsers,
+        // for the same duration as the revocation TTL — ensuring a revocation event
         // propagates to all cached copies within the documented window.
         // stale-while-revalidate lets CDNs serve the old response while they
         // refresh it in the background, preventing latency spikes on expiry.
-        const cacheControl = `public, s-maxage=${RESPONSE_CACHE_MAX_AGE_SECONDS}, stale-while-revalidate=30`;
+        // Revoked, mismatched or otherwise unverified 200s are trust-sensitive
+        // and must not be stored by intermediaries.
+        const cacheControl = verified
+            ? `public, s-maxage=${RESPONSE_CACHE_MAX_AGE_SECONDS}, stale-while-revalidate=30`
+            : NO_STORE;
 
         return withCors(NextResponse.json(
             {

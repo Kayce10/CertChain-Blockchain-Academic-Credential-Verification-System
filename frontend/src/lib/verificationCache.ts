@@ -192,5 +192,10 @@ export async function invalidateCachedRevocationStatus(tokenId: string): Promise
 // Documented TTLs (for HTTP Cache-Control header in the route)
 // ---------------------------------------------------------------------------
 
-/** Maximum seconds a CDN/browser may cache a verification response. */
+/**
+ * Caching policy for GET /api/verify/[token] (Issue #345):
+ * - verified (200): `public, s-maxage=<this TTL>, stale-while-revalidate=30`
+ * - revoked / mismatch / unavailable (200) and all errors (4xx/5xx): `no-store`
+ *
+ * Maximum seconds a CDN/browser may cache a verified verification response. */
 export const RESPONSE_CACHE_MAX_AGE_SECONDS = REVOCATION_TTL_SECONDS;
