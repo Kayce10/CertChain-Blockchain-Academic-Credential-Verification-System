@@ -159,6 +159,19 @@ describe('POST /api/account/notifications/unsubscribe', () => {
         expect(state.updateCalls).toHaveLength(0);
     });
 
+    it('rejects a tampered token and mutates nothing', async () => {
+        const { POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
+        const validToken = createUnsubscribeToken(USER_A);
+        const tamperedToken = `${validToken.slice(0, -1)}${validToken.endsWith('0') ? '1' : '0'}`;
+
+        const response = await POST(
+            unsubscribeRequest('POST', { userId: USER_A, token: tamperedToken }),
+        );
+
+        expect(response.status).toBe(401);
+        expect(state.updateCalls).toHaveLength(0);
+    });
+
     it("updates only the token's own user when the token is valid", async () => {
         const { POST } = await import('../src/app/api/account/notifications/unsubscribe/route');
         const token = createUnsubscribeToken(USER_A);
