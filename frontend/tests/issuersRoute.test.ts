@@ -102,6 +102,84 @@ describe('GET /api/issuers — route handler', async () => {
         expect(issuer).not.toHaveProperty('created_at');     // remapped to verified_at
     });
 
+    it('pins the exact issuer JSON shape (field names and nullability)', async () => {
+        vi.mocked(createClient).mockReturnValue({
+            from: vi.fn().mockReturnValue({
+                select: vi.fn().mockReturnThis(),
+                eq: vi.fn().mockReturnThis(),
+                order: vi.fn().mockResolvedValue({ data: mockVerifiedIssuers, error: null }),
+            }),
+        } as never);
+
+        const req = new Request('http://localhost/api/issuers');
+        // @ts-expect-error NextRequest vs Request
+        const res = await GET(req);
+        const body = await res.json();
+
+        expect(Object.keys(body).sort()).toEqual(['issuers', 'success']);
+        for (const issuer of body.issuers) {
+            expect(Object.keys(issuer).sort()).toEqual(
+                ['authorization_tx_hash', 'id', 'name', 'verified_at', 'wallet_address'],
+            );
+        }
+        // Nullable fields must serialize as null, not be dropped or coerced.
+        expect(body.issuers[1].wallet_address).toBeNull();
+        expect(body.issuers[1].authorization_tx_hash).toBeNull();
+        expect(typeof body.issuers[0].id).toBe('string');
+        expect(typeof body.issuers[0].name).toBe('string');
+    });
+
+    it('returns an empty issuers array (not null) when no institutions are verified', async () => {
+        vi.mocked(createClient).mockReturnValue({
+            from: vi.fn().mockReturnValue({
+                select: vi.fn().mockReturnThis(),
+                eq: vi.fn().mockReturnThis(),
+                order: vi.fn().mockResolvedValue({ data: [], error: null }),
+            }),
+        } as never);
+
+        const req = new Request('http://localhost/api/issuers');
+        // @ts-expect-error NextRequest vs Request
+        const res = await GET(req);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body).toEqual({ success: true, issuers: [] });
+    });
+
+    it('treats a null data payload from Supabase as an empty registry', async () => {
+        vi.mocked(createClient).mockReturnValue({
+            from: vi.fn().mockReturnValue({
+                select: vi.fn().mockReturnThis(),
+                eq: vi.fn().mockReturnThis(),
+                order: vi.fn().mockResolvedValue({ data: null, error: null }),
+            }),
+        } as never);
+
+        const req = new Request('http://localhost/api/issuers');
+        // @ts-expect-error NextRequest vs Request
+        const res = await GET(req);
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.issuers).toEqual([]);
+    });
+
+    it('queries only verified institutions, newest first, with public columns', async () => {
+        const order = vi.fn().mockResolvedValue({ data: [], error: null });
+        const eq = vi.fn().mockReturnValue({ order });
+        const select = vi.fn().mockReturnValue({ eq });
+        vi.mocked(createClient).mockReturnValue({
+            from: vi.fn().mockReturnValue({ select }),
+        } as never);
+
+        const req = new Request('http://localhost/api/issuers');
+        // @ts-expect-error NextRequest vs Request
+        await GET(req);
+
+        expect(select).toHaveBeenCalledWith('id, name, wallet_address, authorization_tx_hash, created_at');
+        expect(eq).toHaveBeenCalledWith('verified', true);
+        expect(order).toHaveBeenCalledWith('created_at', { ascending: false });
+    });
+
     it('returns 503 when Supabase config is missing', async () => {
         // Temporarily override to simulate missing config
         const { runtimeConfig } = await import('@/lib/runtimeConfig');
