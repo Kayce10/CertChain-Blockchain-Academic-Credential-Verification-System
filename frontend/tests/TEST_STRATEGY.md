@@ -154,6 +154,7 @@ per-wallet matrix below cannot be automated and has to be walked by a human.
 | [walletModalA11y.test.ts](./walletModalA11y.test.ts) | That the modal's icon buttons are identified and labelled. Pins the kit's real SVG path data, so a kit upgrade that redraws an icon fails here. |
 | [studentProvisioning.test.ts](./studentProvisioning.test.ts) | Signature normalisation across base64 / `Uint8Array` / hex, including a hex round-trip through verification. |
 | [playwright/](./playwright/) | The full issue ? verify ? revoke cycle, with the wallet stubbed via E2E state. |
+| [playwright/claim.spec.ts](./playwright/claim.spec.ts) | The `/claim` wallet-ownership flow end to end: success, a closed or failing connect, a wallet without message signing (Albedo), a declined or refused signature, already-claimed wallets, expired/used nonces and nonce-start failures. The stand-in wallet's failure modes are set per test with `E2eState.wallet` (`walletId`, `connectAddress`, `connectError`, `signMessageError`; see `src/lib/e2e.ts`). |
 
 ### What is **not** covered automatically
 

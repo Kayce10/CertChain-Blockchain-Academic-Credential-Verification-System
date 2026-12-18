@@ -19,11 +19,13 @@ export const dynamic = 'force-dynamic';
  * This cron:
  *   1. Reads a page of credential token IDs from the Supabase index,
  *      continuing from a persisted cursor so successive runs cover the
- *      whole set (Issue #137).
+ *      whole set (Issue #137). The cursor only moves past credentials this
+ *      run actually reached, and a run that is close to the function
+ *      timeout stops early and saves its place (Issue #314).
  *   2. For each, calls bump_credential on-chain (idempotent; no-op when
  *      TTL is already healthy per PERSISTENT_THRESHOLD).
  *   3. Records a per-run summary (count bumped, count failed, duration,
- *      coverage: processed + remaining).
+ *      coverage: scanned this run, remaining after the cursor, total).
  *   4. Returns a structured response that the admin dashboard can surface.
  *
  * Scheduled in vercel.json. Calls are authorized via CRON_SECRET.
@@ -33,10 +35,25 @@ export const dynamic = 'force-dynamic';
  * on-call when it falls below the threshold.
  */
 
-// How many credentials to bump in a single cron run (page size).
-// Adjust based on Vercel function timeout limits (default: 60 s for Hobby,
-// 300 s for Pro). Each bump_credential call is a cheap Soroban read+write.
-const BATCH_LIMIT = 500;
+// How many credentials to read in a single cron run (page size). Override
+// with TTL_KEEPER_BATCH_LIMIT (1-1000). Each bump_credential call is a cheap
+// Soroban read+write, but confirming a submitted transaction can take tens of
+// seconds, so the time budget below is what actually bounds a run.
+const DEFAULT_BATCH_LIMIT = 500;
+const MAX_BATCH_LIMIT = 1000;
+
+// Stop starting new credentials once this much of the run has elapsed, so the
+// cursor is saved before the platform kills the function (Vercel: 60 s Hobby,
+// 300 s Pro). Override with TTL_KEEPER_TIME_BUDGET_MS.
+const DEFAULT_TIME_BUDGET_MS = 240_000;
+
+function positiveIntEnv(name: string, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
+    const raw = process.env[name];
+    if (raw == null || raw.trim() === '') return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1) return fallback;
+    return Math.min(value, max);
+}
 
 // Minimum remaining ledgers that triggers a bump call (≈ 6 months, matching
 // the PERSISTENT_THRESHOLD constant in the contract).
@@ -70,11 +87,22 @@ interface KeeperRunSummary {
     // Transaction hashes for every successful bump, so a scheduled run leaves
     // an auditable on-chain trail (acceptance: "logs the transaction hash").
     bumpedTransactions: Array<{ tokenId: string; txHash: string }>;
-    // Coverage (Issue #137): keyset pagination across invocations.
+    // Coverage (Issue #137, #314): keyset pagination across invocations.
     cursorStart: string | null;
     cursorEnd: string | null;
+    /** Credentials this run reached (TTL read attempted). */
     processedThisRun: number;
-    remainingAfterRun: number;
+    /** Credentials fetched for this run but left for the next one (time budget). */
+    deferredThisRun: number;
+    /** Credentials after `cursorEnd` still to be visited in this sweep; null if the count failed. */
+    remainingAfterRun: number | null;
+    /** Credentials in the index; null if the count failed. */
+    totalInIndex: number | null;
+    /** True when the run stopped early to stay inside the function timeout. */
+    budgetExhausted: boolean;
+    /** False when the cursor could not be read or saved: the sweep would not advance. */
+    cursorHealthy: boolean;
+    cursorError: string | null;
     wrapped: boolean;
 }
 
@@ -242,43 +270,81 @@ async function bumpCredentialOnChain(tokenId: string): Promise<{ success: boolea
     }
 }
 
+function errorMessage(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    if (error && typeof error === 'object' && 'message' in error) {
+        return String((error as { message: unknown }).message);
+    }
+    return String(error);
+}
+
 /**
- * Read the persisted keyset cursor (last token_id processed). Returns null
- * when no cursor has been recorded yet (start from the beginning).
+ * Read the persisted keyset cursor (last token_id processed). `value` is null
+ * when no cursor has been recorded yet (start from the beginning). A read
+ * error is reported rather than treated as "no cursor": silently starting
+ * over on every run would re-scan the first page forever and never reach
+ * the rest of the set (Issue #314).
  */
-async function readCursor(supabase: ReturnType<typeof getServiceRoleClient>): Promise<string | null> {
+async function readCursor(
+    supabase: ReturnType<typeof getServiceRoleClient>,
+): Promise<{ value: string | null; error: string | null }> {
     try {
         const { data, error } = await supabase
             .from(CURSOR_TABLE)
             .select('last_token_id')
             .eq('id', CURSOR_ROW_ID)
             .maybeSingle();
-        if (error || !data) return null;
-        const value = (data as { last_token_id?: string | null }).last_token_id;
-        return value != null ? String(value) : null;
-    } catch {
-        return null;
+        if (error) return { value: null, error: errorMessage(error) };
+        const value = (data as { last_token_id?: string | null } | null)?.last_token_id;
+        return { value: value != null ? String(value) : null, error: null };
+    } catch (error) {
+        return { value: null, error: errorMessage(error) };
     }
 }
 
 /**
  * Persist the keyset cursor so the next invocation continues where this one
- * left off. Best-effort: a failure here only means the next run restarts
- * from the beginning, which is safe (bumps are idempotent).
+ * left off. Returns the error message on failure: the bumps already made are
+ * fine (they are idempotent), but the sweep will not advance until the
+ * cursor can be saved, so the run reports it.
  */
 async function writeCursor(
     supabase: ReturnType<typeof getServiceRoleClient>,
     lastTokenId: string | null,
-): Promise<void> {
+): Promise<string | null> {
     try {
-        await supabase
+        const { error } = await supabase
             .from(CURSOR_TABLE)
             .upsert(
                 { id: CURSOR_ROW_ID, last_token_id: lastTokenId, updated_at: new Date().toISOString() },
                 { onConflict: 'id' },
             );
+        return error ? errorMessage(error) : null;
+    } catch (error) {
+        return errorMessage(error);
+    }
+}
+
+/**
+ * Count credentials in the index, optionally only those after `afterTokenId`
+ * in cursor order. Returns null when the count is unavailable; coverage is
+ * then reported as unknown rather than guessed.
+ */
+async function countCredentials(
+    supabase: ReturnType<typeof getServiceRoleClient>,
+    afterTokenId: string | null,
+): Promise<number | null> {
+    try {
+        let query = supabase
+            .from('credentials')
+            .select('token_id', { count: 'exact', head: true });
+        if (afterTokenId != null) {
+            query = query.gt('token_id', afterTokenId);
+        }
+        const { count, error } = await query;
+        return error || count == null ? null : count;
     } catch {
-        // Best-effort; see doc comment.
+        return null;
     }
 }
 
@@ -310,17 +376,33 @@ export async function GET(request: NextRequest) {
         }, { status: 503 });
     }
 
-    const cursorStart = await readCursor(supabase);
+    const batchLimit = positiveIntEnv('TTL_KEEPER_BATCH_LIMIT', DEFAULT_BATCH_LIMIT, MAX_BATCH_LIMIT);
+    const timeBudgetMs = positiveIntEnv('TTL_KEEPER_TIME_BUDGET_MS', DEFAULT_TIME_BUDGET_MS);
+
+    const cursorRead = await readCursor(supabase);
+    if (cursorRead.error) {
+        structuredLog('ERROR', 'TTL keeper: cursor could not be read; sweeping from the start', requestId, {
+            runId,
+            error: cursorRead.error,
+        });
+        captureException(new Error(cursorRead.error), { runId, phase: 'read-cursor' });
+    }
+    const cursorStart = cursorRead.value;
 
     // Fetch a page of credential token IDs, continuing from the cursor.
     // Revoked credentials are deliberately included (Issue #138): excluding
     // them lets their entries archive, and verify_credential would then return
     // "not found" instead of "revoked". bump_credential works on them too.
+    //
+    // token_id is a unique TEXT column, so the order is lexicographic ("10"
+    // sorts before "9"). That is fine for coverage: the page order and the
+    // `gt` cursor filter use the same comparison, so every row is visited
+    // exactly once per sweep.
     let query = supabase
         .from('credentials')
         .select('token_id, revoked')
         .order('token_id', { ascending: true })
-        .limit(BATCH_LIMIT);
+        .limit(batchLimit);
     if (cursorStart != null) {
         query = query.gt('token_id', cursorStart);
     }
@@ -351,8 +433,18 @@ export async function GET(request: NextRequest) {
     let minRemainingTtlLedgers: number | null = null;
     const failedTokenIds: string[] = [];
     const bumpedTransactions: Array<{ tokenId: string; txHash: string }> = [];
+    let processed = 0;
+    let budgetExhausted = false;
 
     for (const tokenId of tokenIds) {
+        // Leave the rest of the page to the next run rather than be killed
+        // mid-page with the cursor unsaved (Issue #314).
+        if (processed > 0 && Date.now() - startMs >= timeBudgetMs) {
+            budgetExhausted = true;
+            break;
+        }
+        processed++;
+
         // Read the current remaining TTL so the summary can report how close
         // credentials are to archival (Issue #139).
         const ttlRead = await getRemainingTtlLedgers(tokenId);
@@ -389,9 +481,33 @@ export async function GET(request: NextRequest) {
         }
     }
 
-    const cursorEnd = tokenIds.length > 0 ? tokenIds[tokenIds.length - 1] : cursorStart;
-    const wrapped = tokenIds.length < BATCH_LIMIT;
-    await writeCursor(supabase, wrapped ? null : cursorEnd);
+    // The cursor only moves past credentials this run actually reached.
+    const cursorEnd = processed > 0 ? tokenIds[processed - 1] : cursorStart;
+    const deferredThisRun = tokenIds.length - processed;
+    const remainingAfterRun = await countCredentials(supabase, cursorEnd);
+    const totalInIndex = await countCredentials(supabase, null);
+    // End of the set: a short page read to the end, or nothing left after it.
+    const wrapped = !budgetExhausted
+        && (tokenIds.length < batchLimit || remainingAfterRun === 0);
+    const cursorWriteError = await writeCursor(supabase, wrapped ? null : cursorEnd);
+    if (cursorWriteError) {
+        structuredLog('ERROR', 'TTL keeper: cursor could not be saved; the sweep will not advance', requestId, {
+            runId,
+            cursorEnd,
+            error: cursorWriteError,
+        });
+        captureException(new Error(cursorWriteError), { runId, phase: 'write-cursor' });
+    }
+    const cursorError = cursorRead.error ?? cursorWriteError;
+    const cursorHealthy = cursorError == null;
+    if (budgetExhausted) {
+        structuredLog('WARN', 'TTL keeper: time budget reached; continuing next run', requestId, {
+            runId,
+            processed,
+            deferredThisRun,
+            timeBudgetMs,
+        });
+    }
 
     const keeperBalanceXlm = await getKeeperBalance();
     const lowBalance = keeperBalanceXlm != null && keeperBalanceXlm < KEEPER_MIN_BALANCE_XLM;
@@ -416,7 +532,7 @@ export async function GET(request: NextRequest) {
 
     const failureCount = bumpFailed + ttlReadFailed;
     const status: KeeperRunSummary['status'] = failureCount === 0
-        ? 'succeeded'
+        ? cursorHealthy ? 'succeeded' : 'partial'
         : bumpSucceeded > 0 || bumpSkipped > 0
             ? 'partial'
             : 'failed';
@@ -439,8 +555,13 @@ export async function GET(request: NextRequest) {
         bumpedTransactions,
         cursorStart,
         cursorEnd,
-        processedThisRun: tokenIds.length,
-        remainingAfterRun: wrapped ? 0 : -1,
+        processedThisRun: processed,
+        deferredThisRun,
+        remainingAfterRun: wrapped ? 0 : remainingAfterRun,
+        totalInIndex,
+        budgetExhausted,
+        cursorHealthy,
+        cursorError,
         wrapped,
     };
 
@@ -461,6 +582,11 @@ export async function GET(request: NextRequest) {
             minRemainingTtlLedgers,
             lowTtl,
             lowBalance,
+            processedThisRun: processed,
+            remainingAfterRun: summary.remainingAfterRun,
+            totalInIndex,
+            budgetExhausted,
+            cursorHealthy,
             durationMs: summary.durationMs,
         },
     );
@@ -473,7 +599,7 @@ export async function GET(request: NextRequest) {
             success: status !== 'failed',
             status,
             summary,
-            alert: lowTtl || lowBalance || failureCount > 0,
+            alert: lowTtl || lowBalance || failureCount > 0 || !cursorHealthy,
         },
         { status: status === 'failed' ? 500 : 200 },
     );
