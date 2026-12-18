@@ -40,6 +40,23 @@ export const KNOWN_CREDENTIAL_TYPES = [
 
 const EVIDENCE_URL_PATTERN = /^(https?:\/\/|ipfs:\/\/)/i;
 
+/**
+ * Rejects a CSV upload by name and size before the file is read into memory.
+ * Returns a user-facing message, or null when the file may be read.
+ */
+export function validateCsvFile(
+    file: { name: string; size: number },
+    maxBytes = MAX_CREDENTIAL_IMPORT_BYTES,
+): string | null {
+    if (!/\.csv$/i.test(file.name)) {
+        return 'Only .csv files can be imported.';
+    }
+    if (file.size > maxBytes) {
+        return `This file is ${file.size} bytes; the limit is ${maxBytes} bytes.`;
+    }
+    return null;
+}
+
 export interface CsvCredentialRow {
     /** 1-based data row number (excludes the header row), shown to the user. */
     rowNumber: number;
@@ -178,6 +195,27 @@ export function chunkRows<T>(rows: T[], chunkSize: number = MAX_BATCH_CHUNK_SIZE
         chunks.push(rows.slice(i, i + chunkSize));
     }
     return chunks;
+}
+
+/**
+ * A synchronous single-flight latch for batch submission. React state
+ * (`isBusy`) is only visible after a re-render, so a second click that lands
+ * before that re-render would still pass a state check. Holding a latch
+ * outside React state closes that window: `acquire()` is true for exactly one
+ * caller until `release()` is called.
+ */
+export function createInFlightGuard() {
+    let held = false;
+    return {
+        acquire(): boolean {
+            if (held) return false;
+            held = true;
+            return true;
+        },
+        release(): void {
+            held = false;
+        },
+    };
 }
 
 export function buildCsvTemplateString(): string {
