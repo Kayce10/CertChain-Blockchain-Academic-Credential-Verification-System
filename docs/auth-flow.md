@@ -93,6 +93,14 @@ path; connecting a wallet never creates an account or grants a role on its own.
 Both endpoints are rate-limited per IP. The session link is returned over HTTPS
 and is itself single-use.
 
+Claim and login challenges share `wallet_claim_nonces`, distinguished by their
+`purpose`. Each challenge is valid for 5 minutes. The scheduled
+`/api/cron/auth-nonces` job runs daily at 04:00 UTC and removes rows whose
+`expires_at` has passed; expired challenge records are therefore retained for
+at most 24 hours after expiry (up to 24 hours and 5 minutes after issuance).
+The purge is safe to repeat and leaves unexpired challenges untouched. The job
+requires the existing `CRON_SECRET` configuration.
+
 ### Role Hierarchy within an Institution
 
 | Sub-role | Set in | Permissions |
