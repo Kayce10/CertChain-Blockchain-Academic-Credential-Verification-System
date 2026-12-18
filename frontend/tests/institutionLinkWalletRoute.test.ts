@@ -13,6 +13,7 @@ const {
     mockFirstEqAfterUpdate,
     mockSelectAfterUpdate,
     mockSingleAfterUpdate,
+    mockAuditInsert,
 } = vi.hoisted(() => ({
     mockCreateUserScopedServerClient: vi.fn(),
     mockGetServiceRoleClient: vi.fn(),
@@ -24,6 +25,7 @@ const {
     mockFirstEqAfterUpdate: vi.fn(),
     mockSelectAfterUpdate: vi.fn(),
     mockSingleAfterUpdate: vi.fn(),
+    mockAuditInsert: vi.fn(),
 }));
 
 vi.mock('../src/lib/serverAuth', () => ({
@@ -42,7 +44,7 @@ function request(body: unknown): NextRequest {
             Authorization: 'Bearer valid-token',
             'Content-Type': 'application/json',
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ confirmed: true, ...(body as Record<string, unknown>) }),
     });
 }
 
@@ -74,6 +76,7 @@ describe('institution link wallet route', () => {
             data: { id: 'institution-1', wallet_address: walletAddress },
             error: null,
         });
+        mockAuditInsert.mockResolvedValue({ error: null });
 
         mockGetServiceRoleClient.mockReturnValue({
             from: vi.fn((table: string) => {
@@ -87,6 +90,10 @@ describe('institution link wallet route', () => {
                         error: null,
                     });
                     return builder;
+                }
+
+                if (table === 'admin_audit_logs') {
+                    return { insert: mockAuditInsert };
                 }
 
                 return {
@@ -117,6 +124,16 @@ describe('institution link wallet route', () => {
             authorization_tx_hash: null,
         });
         expect(mockFirstEqAfterUpdate).toHaveBeenCalledWith('id', 'institution-1');
+        expect(mockAuditInsert).toHaveBeenCalledWith({
+            action: 'link_institution_wallet',
+            actor_admin_id: 'institution-user',
+            target_institution_id: 'institution-1',
+            details: {
+                previousWalletAddress: null,
+                newWalletAddress: walletAddress,
+                verificationReset: true,
+            },
+        });
     });
 
     it('does not reset authorization when the same wallet is already linked', async () => {
