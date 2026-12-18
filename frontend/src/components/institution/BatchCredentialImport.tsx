@@ -10,6 +10,8 @@ import {
     validateCsvRows,
     downloadCsvTemplate,
     MAX_BATCH_CHUNK_SIZE,
+    MAX_CREDENTIAL_IMPORT_BYTES,
+    MAX_CREDENTIAL_IMPORT_ROWS,
     type CsvCredentialRow,
     type CsvRowValidation,
 } from '@/lib/batchCredentialImport';
@@ -77,6 +79,15 @@ export function BatchCredentialImport({
         setProgress(null);
 
         try {
+            if (file.size > MAX_CREDENTIAL_IMPORT_BYTES) {
+                const message = `This file is ${file.size} bytes; the limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes.`;
+                setParseErrors([message]);
+                setValidations([]);
+                setPhase('select');
+                toast.error(message);
+                return;
+            }
+
             const text = await file.text();
             const { rows, parseErrors: fileErrors } = parseCredentialCsv(text);
             setParseErrors(fileErrors);
@@ -181,7 +192,8 @@ export function BatchCredentialImport({
                         signature — far fewer signatures than issuing one by one. Every row is
                         validated before anything is uploaded or signed. This path is metadata-only
                         (no attached certificate file per row) — use &quot;Issue credential&quot; for a
-                        single credential with an uploaded document.
+                        single credential with an uploaded document. Imports are limited to{' '}
+                        {MAX_CREDENTIAL_IMPORT_ROWS} rows and {MAX_CREDENTIAL_IMPORT_BYTES / 1024 / 1024} MB.
                     </p>
                     <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border p-10 text-center hover:bg-secondary/50">
                         <FileSpreadsheet className="h-8 w-8 text-muted-foreground" />

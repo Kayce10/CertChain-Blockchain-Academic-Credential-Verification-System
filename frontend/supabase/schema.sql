@@ -2571,29 +2571,38 @@ COMMENT ON TABLE public.cron_run_log IS
 
 
 -- ============================================================================
--- migration: 20261217000000_ttl_keeper_cursor.sql
+-- migration: 20261218000000_admin_audit_action_vocabulary.sql
 -- ============================================================================
 
--- Issue #314: the TTL keeper continues each run from a persisted keyset
--- cursor, but nothing created the table it reads and writes. Every run then
--- started from the beginning and only the first page of credentials was ever
--- bumped. This creates the single-row cursor table.
+-- Keep every action currently written by the API in the audit constraint.
+BEGIN;
 
-CREATE TABLE IF NOT EXISTS public.ttl_keeper_cursor (
-    id TEXT PRIMARY KEY,
-    -- Last credentials.token_id the keeper reached; NULL starts a new sweep.
-    last_token_id TEXT,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+ALTER TABLE public.admin_audit_logs
+    DROP CONSTRAINT IF EXISTS admin_audit_logs_action_check;
 
-ALTER TABLE public.ttl_keeper_cursor ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_audit_logs
+    ADD CONSTRAINT admin_audit_logs_action_check CHECK (
+        action IN (
+            'poc_handover',
+            'generate_recovery_link',
+            'generate_invite_link',
+            'regenerate_invite_link',
+            'deactivate_account',
+            'update_institution',
+            'create_institution',
+            'accept_invite',
+            'triage_self_signup',
+            'create_student',
+            'update_student',
+            'deactivate_student',
+            'reactivate_student',
+            'bulk_import_students',
+            'generate_student_invite',
+            'claim_wallet_attempt',
+            'claim_wallet_success',
+            'link_institution_wallet'
+        )
+    );
 
-DROP POLICY IF EXISTS "Admin can view TTL keeper cursor" ON public.ttl_keeper_cursor;
-CREATE POLICY "Admin can view TTL keeper cursor"
-    ON public.ttl_keeper_cursor FOR SELECT
-    USING (public.is_admin());
-
-COMMENT ON TABLE public.ttl_keeper_cursor IS
-    'Keyset cursor for the TTL keeper cron. Writes use the service-role client; '
-    'admins can read sweep progress.';
+COMMIT;
 

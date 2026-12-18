@@ -195,6 +195,10 @@ export async function logVerificationAttempt(
         errorCategory: options.errorCategory,
     });
 
+    for (const category of options.mismatchReasons ?? []) {
+        recordMetric('verification.mismatch', 1, { category });
+    }
+
     if (!supabase || !token) {
         return;
     }

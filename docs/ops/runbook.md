@@ -90,6 +90,19 @@ once it clears). Configure the log alerting rule on that string, and include
 the check in the weekly review below alongside the pin-keeper and TTL-keeper
 checks.
 
+### Verification mismatch monitoring
+
+The `verification.mismatch` structured metric emits one event per mismatch
+category. Its `context.category` is one of `issuer`, `student`, `hash`, `uri`,
+`ipfs_integrity`, or `missing_on_chain`; it never includes a token, wallet,
+student name, or other PII.
+
+Example log-dashboard queries:
+
+- Vercel Logs: `metric:"verification.mismatch" context.category:"issuer"`
+- Count spikes by category: `metric:"verification.mismatch" | stats count() by context.category`
+- Check integrity failures: `metric:"verification.mismatch" context.category:"ipfs_integrity"`
+
 ### Weekly
 - [ ] Check pin keeper logs — ensure secondary pins are healthy
 - [ ] Check TTL keeper logs — ensure no credentials are approaching expiry (see `docs/ops/ttl-keeper.md`)

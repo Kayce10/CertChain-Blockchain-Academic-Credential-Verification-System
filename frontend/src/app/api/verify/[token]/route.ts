@@ -16,6 +16,7 @@ import {
 } from '@/lib/verificationAudit';
 import { captureException, recordMetric } from '@/lib/debug';
 import { hashApiKey } from '@/lib/apiKey';
+import type { VerificationErrorCode } from '@/lib/verificationCodes';
 import {
     getCachedImmutableData,
     setCachedImmutableData,
@@ -59,6 +60,18 @@ function withCors(response: NextResponse): NextResponse {
         response.headers.set(key, value);
     }
     return response;
+}
+
+function verificationErrorResponse(
+    code: VerificationErrorCode,
+    error: string,
+    status: number,
+    headers?: HeadersInit,
+): NextResponse {
+    return withCors(NextResponse.json(
+        { success: false, code, error },
+        { status, headers },
+    ));
 }
 
 const VERIFY_RATE_LIMIT = {
@@ -213,10 +226,7 @@ export async function GET(
         token = rawToken?.trim() || null;
 
         if (!token) {
-            return withCors(NextResponse.json(
-                { success: false, error: 'Token is required' },
-                { status: 400 },
-            ));
+            return verificationErrorResponse('TOKEN_REQUIRED', 'Token is required', 400);
         }
 
         try {
@@ -226,10 +236,11 @@ export async function GET(
         }
 
         if (!supabase) {
-            return withCors(NextResponse.json(
-                { success: false, error: 'Server configuration error' },
-                { status: 500 },
-            ));
+            return verificationErrorResponse(
+                'SERVER_CONFIGURATION_ERROR',
+                'Server configuration error',
+                500,
+            );
         }
 
         const authHeader = request.headers.get('authorization');
@@ -248,17 +259,19 @@ export async function GET(
                 .maybeSingle();
 
             if (keyError) {
-                return withCors(NextResponse.json(
-                    { success: false, error: 'Database error validating API key' },
-                    { status: 500 }
-                ));
+                return verificationErrorResponse(
+                    'API_KEY_VALIDATION_FAILED',
+                    'Database error validating API key',
+                    500,
+                );
             }
 
             if (!keyData || keyData.revoked) {
-                return withCors(NextResponse.json(
-                    { success: false, error: 'Invalid or revoked API key' },
-                    { status: 401 }
-                ));
+                return verificationErrorResponse(
+                    'INVALID_API_KEY',
+                    'Invalid or revoked API key',
+                    401,
+                );
             }
             
             apiKeyContext = { id: keyData.id, name: keyData.name };
@@ -274,10 +287,11 @@ export async function GET(
                 errorCategory: 'rate_limiter_unconfigured',
                 apiKeyContext,
             });
-            return withCors(NextResponse.json(
-                { success: false, error: 'Server configuration error' },
-                { status: 500 },
-            ));
+            return verificationErrorResponse(
+                'SERVER_CONFIGURATION_ERROR',
+                'Server configuration error',
+                500,
+            );
         }
 
         const rateLimitResponse = await enforceRateLimit(
@@ -290,7 +304,12 @@ export async function GET(
         if (rateLimitResponse) {
             // Issue #87 — rate-limit responses are returned to third-party
             // origins by the embeddable widget, so they must carry CORS too.
-            return withCors(rateLimitResponse as NextResponse);
+            return verificationErrorResponse(
+                'RATE_LIMITED',
+                'Too many requests',
+                rateLimitResponse.status,
+                rateLimitResponse.headers,
+            );
         }
 
         if (token.length > MAX_TOKEN_LENGTH) {
@@ -298,10 +317,7 @@ export async function GET(
                 errorCategory: 'token_too_long',
             });
 
-            return withCors(NextResponse.json(
-                { success: false, error: 'Invalid token' },
-                { status: 400 },
-            ));
+            return verificationErrorResponse('INVALID_TOKEN', 'Invalid token', 400);
         }
 
         const { data, error } = await supabase
@@ -335,10 +351,11 @@ export async function GET(
                 apiKeyContext,
             });
 
-            return withCors(NextResponse.json(
-                { success: false, error: 'Failed to query credential' },
-                { status: 500 },
-            ));
+            return verificationErrorResponse(
+                'CREDENTIAL_QUERY_FAILED',
+                'Failed to query credential',
+                500,
+            );
         }
 
         const tokenId = token;
@@ -367,10 +384,11 @@ export async function GET(
         if (!data && !onChain) {
             await logVerificationAttempt(supabase, request, token, 'not_found', 404, { apiKeyContext });
 
-            return withCors(NextResponse.json(
-                { success: false, error: 'Credential not found' },
-                { status: 404 },
-            ));
+            return verificationErrorResponse(
+                'CREDENTIAL_NOT_FOUND',
+                'Credential not found',
+                404,
+            );
         }
 
         // Issue #232: Synthesize credential record if database row is absent / pruned / erased.
@@ -545,6 +563,7 @@ export async function GET(
                 },
                 verification: {
                     verified,
+                    reasonCode: verified ? 'VERIFIED' : revoked ? 'REVOKED' : 'MISMATCH',
                     revoked,
                     revocationSource,
                     onChainMatch,
@@ -571,10 +590,11 @@ export async function GET(
                 apiKeyContext,
             });
 
-            return withCors(NextResponse.json(
-                { success: false, error: 'Server configuration error' },
-                { status: 500 },
-            ));
+            return verificationErrorResponse(
+                'SERVER_CONFIGURATION_ERROR',
+                'Server configuration error',
+                500,
+            );
         }
 
         if (err instanceof BlockchainUnavailableError) {
@@ -585,10 +605,11 @@ export async function GET(
                 apiKeyContext,
             });
 
-            return withCors(NextResponse.json(
-                { success: false, error: 'Blockchain verification unavailable' },
-                { status: 503 },
-            ));
+            return verificationErrorResponse(
+                'BLOCKCHAIN_UNAVAILABLE',
+                'Blockchain verification unavailable',
+                503,
+            );
         }
 
         await logVerificationAttempt(supabase, request, token, 'server_error', 500, {
@@ -598,9 +619,6 @@ export async function GET(
         });
         captureException(err, { requestId, context: 'GET /api/verify/[token]' });
 
-        return withCors(NextResponse.json(
-            { success: false, error: 'Internal server error' },
-            { status: 500 },
-        ));
+        return verificationErrorResponse('INTERNAL_ERROR', 'Internal server error', 500);
     }
 }

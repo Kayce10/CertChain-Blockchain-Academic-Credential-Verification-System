@@ -22,6 +22,12 @@ const REQUIRED_CSV_COLUMNS: Array<(typeof CSV_TEMPLATE_COLUMNS)[number]> = [
     'issueDate',
 ];
 
+/** Maximum rows accepted by the browser and batch-issuance service. */
+export const MAX_CREDENTIAL_IMPORT_ROWS = 1000;
+
+/** Maximum UTF-8 bytes accepted for a credential CSV upload. */
+export const MAX_CREDENTIAL_IMPORT_BYTES = 5 * 1024 * 1024;
+
 // Matches ACHIEVEMENT_TYPE_BY_CREDENTIAL_TYPE in verifiableCredential.ts and
 // the <SelectItem> options in CredentialUploadFormSections.tsx.
 export const KNOWN_CREDENTIAL_TYPES = [
@@ -59,15 +65,23 @@ function cell(record: Record<string, string>, key: string): string {
 }
 
 export function parseCredentialCsv(fileText: string): CsvParseResult {
+    const parseErrors: string[] = [];
+    const byteLength = new TextEncoder().encode(fileText).byteLength;
+    if (byteLength > MAX_CREDENTIAL_IMPORT_BYTES) {
+        parseErrors.push(
+            `This file is ${byteLength} bytes; the limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes.`,
+        );
+    }
+
     const parsed = Papa.parse<Record<string, string>>(fileText, {
         header: true,
         skipEmptyLines: true,
         transformHeader: (header) => header.trim(),
     });
 
-    const parseErrors: string[] = parsed.errors.map(
+    parseErrors.push(...parsed.errors.map(
         (err) => `Row ${(err.row ?? 0) + 2}: ${err.message}`,
-    );
+    ));
 
     const fields = parsed.meta.fields ?? [];
     const missingColumns = REQUIRED_CSV_COLUMNS.filter((col) => !fields.includes(col));
@@ -90,6 +104,12 @@ export function parseCredentialCsv(fileText: string): CsvParseResult {
         issueDate: cell(record, 'issueDate'),
         evidenceUrl: cell(record, 'evidenceUrl') || undefined,
     }));
+
+    if (rows.length > MAX_CREDENTIAL_IMPORT_ROWS) {
+        parseErrors.push(
+            `This file has ${rows.length} rows; the limit is ${MAX_CREDENTIAL_IMPORT_ROWS} per import. Split it into smaller files.`,
+        );
+    }
 
     return { rows, parseErrors };
 }
