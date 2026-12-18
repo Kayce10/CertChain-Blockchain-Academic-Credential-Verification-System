@@ -9,6 +9,7 @@ import {
     parseCredentialCsv,
     validateCsvRows,
     downloadCsvTemplate,
+    validateCsvFile,
     MAX_BATCH_CHUNK_SIZE,
     MAX_CREDENTIAL_IMPORT_BYTES,
     MAX_CREDENTIAL_IMPORT_ROWS,
@@ -83,12 +84,12 @@ export function BatchCredentialImport({
         setProgress(null);
 
         try {
-            if (file.size > MAX_CREDENTIAL_IMPORT_BYTES) {
-                const message = `This file is ${file.size} bytes; the limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes.`;
-                setParseErrors([message]);
+            const fileError = validateCsvFile(file);
+            if (fileError) {
+                setParseErrors([fileError]);
                 setValidations([]);
                 setPhase('select');
-                toast.error(message);
+                toast.error(fileError);
                 return;
             }
 

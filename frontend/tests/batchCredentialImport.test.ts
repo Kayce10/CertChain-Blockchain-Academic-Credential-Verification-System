@@ -8,6 +8,7 @@ import {
     MAX_CREDENTIAL_IMPORT_BYTES,
     MAX_CREDENTIAL_IMPORT_ROWS,
     parseCredentialCsv,
+    validateCsvFile,
     validateCsvRow,
     validateCsvRows,
     type CsvCredentialRow,
@@ -119,6 +120,17 @@ describe('parseCredentialCsv', () => {
         const { parseErrors } = parseCredentialCsv('x'.repeat(MAX_CREDENTIAL_IMPORT_BYTES + 1));
 
         expect(parseErrors.join(' ')).toContain(`limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes`);
+    });
+
+    it('validateCsvFile rejects oversized and non-CSV files before they are read', () => {
+        expect(validateCsvFile({ name: 'big.csv', size: MAX_CREDENTIAL_IMPORT_BYTES + 1 })).toContain(
+            `limit is ${MAX_CREDENTIAL_IMPORT_BYTES} bytes`,
+        );
+        expect(validateCsvFile({ name: 'notes.pdf', size: 10 })).toBe('Only .csv files can be imported.');
+    });
+
+    it('validateCsvFile accepts a CSV within the limit', () => {
+        expect(validateCsvFile({ name: 'roster.CSV', size: MAX_CREDENTIAL_IMPORT_BYTES })).toBeNull();
     });
 
     it('lowercases credentialType and trims whitespace on every field', () => {

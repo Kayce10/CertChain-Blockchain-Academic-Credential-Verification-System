@@ -30,6 +30,7 @@ import {
 } from '@/components/ui/dialog';
 import { captureException } from '@/lib/debug';
 import { safeGetSession } from '@/lib/supabase';
+import { validateCsvFile } from '@/lib/batchCredentialImport';
 import {
     downloadStudentCsvTemplate,
     parseStudentCsv,
@@ -197,6 +198,15 @@ export function StudentRoster() {
     };
 
     const handleFile = async (file: File) => {
+        const fileError = validateCsvFile(file);
+        if (fileError) {
+            setImportErrors([fileError]);
+            setImportRows([]);
+            setRowErrors([]);
+            setImportReport(null);
+            return;
+        }
+
         const text = await file.text();
         const { rows, parseErrors } = parseStudentCsv(text);
 
