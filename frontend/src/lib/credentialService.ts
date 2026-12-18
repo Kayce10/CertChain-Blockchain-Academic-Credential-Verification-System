@@ -12,6 +12,7 @@ import { runtimeConfig } from './runtimeConfig';
 import { debugLog, captureException, recordMetric } from './debug';
 import { getE2eState, updateE2eState } from './e2e';
 import type { StellarSigner } from './stellarSigner';
+import { invalidateCachedRevocationStatus } from './verificationCache';
 
 export interface Subject {
     id: string;
@@ -312,6 +313,7 @@ export async function revokeCredentialById(
 
         if (credential.token_id) {
             await revokeCredentialOnStellar(credential.token_id, issuer);
+            await invalidateCachedRevocationStatus(credential.token_id);
             debugLog('Credential revoked on Stellar network.');
         }
 
