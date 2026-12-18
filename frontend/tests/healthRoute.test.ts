@@ -76,6 +76,7 @@ vi.mock('@/lib/runtimeConfig', () => ({
 }));
 
 import { GET } from '../src/app/api/health/route';
+import { healthProbeCache } from '../src/lib/healthCache';
 
 /* ── Helpers ─────────────────────────────────────────────────────────────────── */
 
@@ -116,6 +117,8 @@ function mockHealthyProbes() {
 describe('GET /api/health', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        // Each test probes afresh; caching has its own tests below.
+        healthProbeCache.clear();
         resetDefaultConfig();
         mockHealthyProbes();
     });
@@ -253,6 +256,107 @@ describe('GET /api/health', () => {
         expect(body.dependencies.ipfsGateway).toMatchObject({
             status: 'unreachable',
             detail: 'Network down',
+        });
+    });
+    describe('probe cache (#313)', () => {
+        afterEach(() => {
+            delete process.env.HEALTH_CACHE_TTL_MS;
+            vi.restoreAllMocks();
+        });
+
+        const probeRuns = () => mockSimulateTransaction.mock.calls.length;
+        const outboundFetches = () => vi.mocked(fetch).mock.calls.length;
+
+        it('serves repeat requests inside the TTL without probing again', async () => {
+            const first = await GET();
+            const firstBody = await first.json();
+            expect(first.headers.get('X-Health-Cache')).toBe('MISS');
+            expect(firstBody.cache).toEqual({ hit: false, ageSeconds: 0, ttlSeconds: 15 });
+
+            for (let i = 0; i < 25; i++) {
+                const again = await GET();
+                expect(again.status).toBe(200);
+                expect(again.headers.get('X-Health-Cache')).toBe('HIT');
+                const body = await again.json();
+                expect(body.cache.hit).toBe(true);
+                // The probe time is reported, not the request time.
+                expect(body.timestamp).toBe(firstBody.timestamp);
+                expect(body.dependencies).toEqual(firstBody.dependencies);
+            }
+
+            expect(probeRuns()).toBe(1);
+            expect(outboundFetches()).toBe(2); // Supabase + IPFS, once
+        });
+
+        it('shares one probe run between concurrent requests', async () => {
+            let release: () => void = () => {};
+            mockSimulateTransaction.mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        release = () => resolve({ result: { retval: 'base64-scval' } });
+                    }),
+            );
+
+            const pending = Array.from({ length: 20 }, () => GET());
+            await vi.waitFor(() => expect(probeRuns()).toBe(1));
+            release();
+            const responses = await Promise.all(pending);
+
+            expect(probeRuns()).toBe(1);
+            expect(responses.map((r) => r.status)).toEqual(Array(20).fill(200));
+            expect(responses.filter((r) => r.headers.get('X-Health-Cache') === 'MISS')).toHaveLength(1);
+        });
+
+        it('probes again once the TTL has passed', async () => {
+            let now = 1_000_000;
+            vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+            await GET();
+            now += 14_999;
+            const cached = await GET();
+            expect(cached.headers.get('X-Health-Cache')).toBe('HIT');
+            expect(cached.headers.get('Cache-Control')).toBe('public, max-age=1, s-maxage=1');
+            expect(probeRuns()).toBe(1);
+
+            now += 1;
+            const fresh = await GET();
+            expect(fresh.headers.get('X-Health-Cache')).toBe('MISS');
+            expect(probeRuns()).toBe(2);
+        });
+
+        it('caches unhealthy results too, keeping their status code', async () => {
+            mockSimulateTransaction.mockRejectedValue(new Error('RPC unreachable'));
+            vi.stubGlobal(
+                'fetch',
+                vi.fn(async () => {
+                    throw new Error('Network down');
+                }),
+            );
+
+            expect((await GET()).status).toBe(503);
+            const again = await GET();
+            expect(again.status).toBe(503);
+            expect(again.headers.get('X-Health-Cache')).toBe('HIT');
+            expect(probeRuns()).toBe(1);
+        });
+
+        it('lets shared caches store a fresh result for the TTL', async () => {
+            const response = await GET();
+            expect(response.headers.get('Cache-Control')).toBe('public, max-age=15, s-maxage=15');
+        });
+
+        it('honours HEALTH_CACHE_TTL_MS, and 0 turns caching off', async () => {
+            process.env.HEALTH_CACHE_TTL_MS = '60000';
+            const body = await (await GET()).json();
+            expect(body.cache.ttlSeconds).toBe(60);
+
+            healthProbeCache.clear();
+            process.env.HEALTH_CACHE_TTL_MS = '0';
+            const runsBefore = probeRuns();
+            const uncached = await GET();
+            await GET();
+            expect(probeRuns() - runsBefore).toBe(2);
+            expect(uncached.headers.get('Cache-Control')).toBe('no-store');
         });
     });
 });

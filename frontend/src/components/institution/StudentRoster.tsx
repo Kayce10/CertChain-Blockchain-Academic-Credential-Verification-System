@@ -84,7 +84,8 @@ function StatusBadge({ student }: { student: Student }) {
             ? { label: 'Deactivated', className: 'bg-destructive/12 text-destructive border-destructive/25' }
             : student.status === 'active'
               ? { label: 'Active', className: 'bg-success/12 text-success border-success/25' }
-              : { label: 'Invited', className: 'bg-info/12 text-info border-info/25' };
+              : // A /12 info tint gives 4.44:1 behind text-info (WCAG AA needs 4.5:1).
+                { label: 'Invited', className: 'bg-info/8 text-info border-info/25' };
 
     return (
         <span
