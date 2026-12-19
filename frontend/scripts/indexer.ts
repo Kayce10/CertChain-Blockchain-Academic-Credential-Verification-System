@@ -4,6 +4,7 @@ import { rpc, scValToNative } from '@stellar/stellar-sdk';
 import { createClient } from '@supabase/supabase-js';
 import { getConfiguredContractId } from '../src/lib/runtimeConfig';
 import { evaluateIndexerLag, formatLagMetric } from './indexerHealth';
+import { syncLedgerRange } from './indexerSync';
 
 const RPC_URL = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL;
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -64,107 +65,108 @@ class EventProcessingError extends Error {
     }
 }
 
+/**
+ * Applies one event. Errors are thrown, not logged and dropped, so the caller
+ * holds the cursor below a failed event and retries it. Handlers are idempotent
+ * (upserts and keyed updates), so replaying an event is safe.
+ */
 async function processEvent(event: rpc.Api.EventResponse) {
     // The getEvents filter already restricts results to our contract, so we only
     // need to guard the event kind here.
     if (event.type !== 'contract') return;
 
-    try {
-        // In @stellar/stellar-sdk v15, getEvents already decodes topic/value to
-        // xdr.ScVal — pass them straight to scValToNative (no base64 fromXDR).
-        const topics = event.topic.map((val) => scValToNative(val));
-        const eventName = topics[0]?.toString();
-        const data = scValToNative(event.value);
+    // In @stellar/stellar-sdk v15, getEvents already decodes topic/value to
+    // xdr.ScVal — pass them straight to scValToNative (no base64 fromXDR).
+    const topics = event.topic.map((val) => scValToNative(val));
+    const eventName = topics[0]?.toString();
+    const data = scValToNative(event.value);
 
-        console.log(`Processing event: ${eventName} at ledger ${event.ledger}`);
+    console.log(`Processing event: ${eventName} at ledger ${event.ledger}`);
 
-        if (eventName === 'cred_iss') {
-            const tokenId = topics[1]?.toString();
-            // Data is (student, issuer, credential_hash, ipfs_uri)
-            const student = data[0]?.toString();
-            const issuer = data[1]?.toString();
-            const credentialHash = bytesToHex(data[2]);
-            const ipfsUri = data[3]?.toString();
-            // ipfsUri is 'ipfs://<hash>'
-            const ipfsHash = ipfsUri?.replace('ipfs://', '') || '';
+    if (eventName === 'cred_iss') {
+        const tokenId = topics[1]?.toString();
+        // Data is (student, issuer, credential_hash, ipfs_uri)
+        const student = data[0]?.toString();
+        const issuer = data[1]?.toString();
+        const credentialHash = bytesToHex(data[2]);
+        const ipfsUri = data[3]?.toString();
+        // ipfsUri is 'ipfs://<hash>'
+        const ipfsHash = ipfsUri?.replace('ipfs://', '') || '';
 
-            // Ensure institution exists (or we just map by wallet_address)
-            const { data: instData } = await supabase
-                .from('institutions')
-                .select('id')
-                .eq('wallet_address', issuer)
-                .maybeSingle();
+        // Ensure institution exists (or we just map by wallet_address)
+        const { data: instData } = await supabase
+            .from('institutions')
+            .select('id')
+            .eq('wallet_address', issuer)
+            .maybeSingle();
 
-            const institutionId = instData?.id || null;
+        const institutionId = instData?.id || null;
 
-            // Ensure student exists
-            const { data: stuData } = await supabase
-                .from('students')
-                .select('id')
-                .eq('wallet_address', student)
-                .maybeSingle();
-            
-            const studentId = stuData?.id || null;
+        // Ensure student exists
+        const { data: stuData } = await supabase
+            .from('students')
+            .select('id')
+            .eq('wallet_address', student)
+            .maybeSingle();
 
-            const { error } = await supabase
-                .from('credentials')
-                .upsert({
-                    token_id: tokenId,
-                    student_id: studentId,
-                    student_wallet_address: student,
-                    institution_id: institutionId,
-                    issuer_wallet_address: issuer,
-                    ipfs_hash: ipfsHash,
-                    blockchain_hash: credentialHash,
-                    metadata: {}, // Empty for indexed-only ones if not known
-                    issued_at: new Date(event.ledgerClosedAt).toISOString(),
-                    revoked: false
-                }, { onConflict: 'token_id' });
-            
-            if (error) console.error('Error inserting credential:', error);
-        } else if (eventName === 'cred_rev') {
-            const tokenId = topics[1]?.toString();
-            const { error } = await supabase
-                .from('credentials')
-                .update({
-                    revoked: true,
-                    revoked_at: new Date(event.ledgerClosedAt).toISOString(),
-                    revocation_source: 'issuer',
-                })
-                .eq('token_id', tokenId);
+        const studentId = stuData?.id || null;
 
-            if (error) console.error('Error revoking credential:', error);
-        } else if (eventName === 'cred_rev_owner') {
-            const tokenId = topics[1]?.toString();
-            const { error } = await supabase
-                .from('credentials')
-                .update({
-                    revoked: true,
-                    revoked_at: new Date(event.ledgerClosedAt).toISOString(),
-                    revocation_source: 'platform',
-                })
-                .eq('token_id', tokenId);
+        const { error } = await supabase
+            .from('credentials')
+            .upsert({
+                token_id: tokenId,
+                student_id: studentId,
+                student_wallet_address: student,
+                institution_id: institutionId,
+                issuer_wallet_address: issuer,
+                ipfs_hash: ipfsHash,
+                blockchain_hash: credentialHash,
+                metadata: {}, // Empty for indexed-only ones if not known
+                issued_at: new Date(event.ledgerClosedAt).toISOString(),
+                revoked: false
+            }, { onConflict: 'token_id' });
 
-            if (error) console.error('Error revoking credential (platform override):', error);
-        } else if (eventName === 'iss_auth') {
-            const issuer = data?.toString();
-            const { error } = await supabase
-                .from('institutions')
-                .update({ verified: true, status: 'verified' })
-                .eq('wallet_address', issuer);
-            
-            if (error) console.error('Error authorizing issuer:', error);
-        } else if (eventName === 'iss_rev') {
-            const issuer = data?.toString();
-            const { error } = await supabase
-                .from('institutions')
-                .update({ verified: false, status: 'suspended' })
-                .eq('wallet_address', issuer);
-            
-            if (error) console.error('Error revoking issuer:', error);
-        }
-    } catch (e) {
-        console.error('Error decoding/processing event:', e);
+        if (error) throw error;
+    } else if (eventName === 'cred_rev') {
+        const tokenId = topics[1]?.toString();
+        const { error } = await supabase
+            .from('credentials')
+            .update({
+                revoked: true,
+                revoked_at: new Date(event.ledgerClosedAt).toISOString(),
+                revocation_source: 'issuer',
+            })
+            .eq('token_id', tokenId);
+
+        if (error) throw error;
+    } else if (eventName === 'cred_rev_owner') {
+        const tokenId = topics[1]?.toString();
+        const { error } = await supabase
+            .from('credentials')
+            .update({
+                revoked: true,
+                revoked_at: new Date(event.ledgerClosedAt).toISOString(),
+                revocation_source: 'platform',
+            })
+            .eq('token_id', tokenId);
+
+        if (error) throw error;
+    } else if (eventName === 'iss_auth') {
+        const issuer = data?.toString();
+        const { error } = await supabase
+            .from('institutions')
+            .update({ verified: true, status: 'verified' })
+            .eq('wallet_address', issuer);
+
+        if (error) throw error;
+    } else if (eventName === 'iss_rev') {
+        const issuer = data?.toString();
+        const { error } = await supabase
+            .from('institutions')
+            .update({ verified: false, status: 'suspended' })
+            .eq('wallet_address', issuer);
+
+        if (error) throw error;
     }
 }
 
@@ -237,62 +239,50 @@ async function run() {
             let endLedger = Math.min(startLedger + MAX_LEDGER_RANGE, networkLatestLedger);
             console.log(`Syncing ledgers ${startLedger} to ${endLedger}`);
 
-            let cursor: string | undefined = undefined;
-            let eventsProcessed = 0;
-            let hasMore = true;
-            let pageCount = 0;
-            const failedEventIds: string[] = [];
-            let lastSuccessfulLedger = startLedger - 1;
-
-            while (hasMore) {
-                if (pageCount >= MAX_PAGINATION_PAGES) {
-                    throw new Error(
-                        `Pagination safety limit reached (${MAX_PAGINATION_PAGES} pages) while syncing ledgers ${startLedger}–${endLedger}. Aborting to avoid infinite loop.`,
-                    );
-                }
-
-                const filters = [{ type: 'contract' as const, contractIds: [contractId] }];
+            const filters = [{ type: 'contract' as const, contractIds: [contractId] }];
+            const sync = await syncLedgerRange<rpc.Api.EventResponse>({
+                startLedger,
+                endLedger,
+                maxPages: MAX_PAGINATION_PAGES,
                 // The RPC accepts exactly one of startLedger / cursor — use the
                 // cursor for subsequent pages so we don't re-fetch the first page.
-                const request: rpc.Server.GetEventsRequest = cursor
-                    ? { filters, cursor, limit: EVENT_BATCH_SIZE }
-                    : { filters, startLedger, limit: EVENT_BATCH_SIZE };
-
-                const response = await server.getEvents(request);
-                const events = response.events ?? [];
-
-                for (const event of events) {
+                fetchPage: async (cursor) => {
+                    const request: rpc.Server.GetEventsRequest = cursor
+                        ? { filters, cursor, limit: EVENT_BATCH_SIZE }
+                        : { filters, startLedger, limit: EVENT_BATCH_SIZE };
+                    const response = await server.getEvents(request);
+                    return { events: response.events ?? [], cursor: response.cursor };
+                },
+                handleEvent: async (event) => {
                     try {
                         await processEvent(event);
-                        eventsProcessed++;
-                        lastSuccessfulLedger = Math.max(lastSuccessfulLedger, event.ledger);
                     } catch (e) {
                         const eventId = `${event.ledger}:${event.txHash ?? 'unknown'}`;
-                        failedEventIds.push(eventId);
                         console.error(new EventProcessingError(eventId, e).message);
+                        throw e;
                     }
-                }
+                },
+            });
 
-                pageCount++;
-                cursor = response.cursor;
-                hasMore = events.length === EVENT_BATCH_SIZE && Boolean(cursor);
-            }
-
-            if (failedEventIds.length > 0) {
+            if (sync.failedEvents.length > 0) {
+                const failedIds = sync.failedEvents.map((e) => `${e.ledger}:${e.txHash ?? 'unknown'}`);
                 console.error(
-                    `Quarantined ${failedEventIds.length} event(s) in ledgers ${startLedger}–${endLedger}: ${failedEventIds.join(', ')}`,
+                    `${sync.failedEvents.length} event(s) failed in ledgers ${startLedger}–${endLedger}: ${failedIds.join(', ')}. Cursor held at ledger ${sync.lastCompleteLedger}; these will be retried.`,
                 );
             }
 
-            // Persist progress up to the last successfully processed ledger so a
-            // failed event is retried on the next poll instead of being skipped.
-            const nextLedger = Math.max(lastSuccessfulLedger + 1, startLedger);
-            await supabase
+            // Persist the cursor only after the range is handled. It stops below the
+            // first failed event, so a failed event is replayed on the next poll.
+            // Replays are idempotent, so overlap with already-applied events is safe.
+            const { error: cursorError } = await supabase
                 .from('indexer_state')
-                .update({ last_ledger: nextLedger - 1 })
+                .update({ last_ledger: sync.lastCompleteLedger })
                 .eq('id', 'main');
+            if (cursorError) {
+                throw new Error(`Failed to persist indexer cursor: ${cursorError.message}`);
+            }
 
-            console.log(`Synced up to ledger ${nextLedger - 1} (${eventsProcessed} events)`);
+            console.log(`Synced up to ledger ${sync.lastCompleteLedger} (${sync.processed} events)`);
         } catch (e) {
             console.error('Indexer loop error:', e);
             await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));

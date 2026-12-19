@@ -132,8 +132,30 @@ describe('institution link wallet route', () => {
                 previousWalletAddress: null,
                 newWalletAddress: walletAddress,
                 verificationReset: true,
+                verificationResetReason: 'wallet_link_changed',
             },
         });
+    });
+
+    it('audits the previous wallet value when replacing an existing link', async () => {
+        const previousWallet = Keypair.random().publicKey();
+        mockMaybeSingle.mockResolvedValue({
+            data: { id: 'institution-1', wallet_address: previousWallet },
+            error: null,
+        });
+
+        const response = await POST(request({ walletAddress }));
+
+        expect(response.status).toBe(200);
+        expect(mockAuditInsert).toHaveBeenCalledWith(
+            expect.objectContaining({
+                action: 'link_institution_wallet',
+                details: expect.objectContaining({
+                    previousWalletAddress: previousWallet,
+                    newWalletAddress: walletAddress,
+                }),
+            }),
+        );
     });
 
     it('does not reset authorization when the same wallet is already linked', async () => {

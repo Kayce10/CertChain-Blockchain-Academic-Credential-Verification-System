@@ -22,6 +22,14 @@ const UNSUBSCRIBE_RATE_LIMIT = {
     prefix: 'unsubscribe',
 } as const;
 
+// Per-account quota on state-changing POSTs, keyed on the userId bound into
+// the verified token so the limit follows the account, not the source IP.
+const UNSUBSCRIBE_USER_RATE_LIMIT = {
+    windowSeconds: 3600,
+    maxRequests: 10,
+    prefix: 'unsubscribe-user',
+} as const;
+
 function settingsRedirect(request: NextRequest, query: string) {
     return NextResponse.redirect(new URL(`/dashboard/settings${query}`, request.url));
 }
@@ -93,6 +101,14 @@ export async function POST(request: NextRequest) {
                 { success: false, error: 'Invalid or expired unsubscribe link' },
                 { status: 401 },
             );
+        }
+
+        const userRateLimitResponse = await enforceRateLimit(request, {
+            ...UNSUBSCRIBE_USER_RATE_LIMIT,
+            identifier: userId,
+        });
+        if (userRateLimitResponse) {
+            return userRateLimitResponse;
         }
 
         const supabase = getServiceRoleClient();
