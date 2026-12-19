@@ -25,6 +25,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import QRCodeModal from './QRCodeModal';
 import { getIPFSUrl } from '@/lib/ipfs';
 import { buildStandardsExportDocument, downloadJsonFile } from '@/lib/standardsExport';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { debugLog, captureException } from '@/lib/debug';
 import { supabase } from '@/lib/supabase';
 
