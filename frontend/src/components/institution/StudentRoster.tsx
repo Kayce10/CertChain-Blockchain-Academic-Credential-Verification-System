@@ -33,7 +33,7 @@ import { safeGetSession } from '@/lib/supabase';
 import { validateCsvFile } from '@/lib/batchCredentialImport';
 import {
     downloadStudentCsvTemplate,
-    parseStudentCsv,
+    safeParseStudentCsv,
     validateStudentRows,
     type CsvStudentRow,
 } from '@/lib/studentRosterImport';
@@ -207,13 +207,27 @@ export function StudentRoster() {
             return;
         }
 
-        const text = await file.text();
-        const { rows, parseErrors } = parseStudentCsv(text);
+        try {
+            const text = await file.text();
+            const { rows, parseErrors, fatalError } = safeParseStudentCsv(text);
 
-        setImportErrors(parseErrors);
-        setImportRows(rows);
-        setRowErrors(validateStudentRows(rows));
-        setImportReport(null);
+            setImportErrors(parseErrors);
+            setImportRows(rows);
+            setRowErrors(validateStudentRows(rows));
+            setImportReport(null);
+            if (fatalError) {
+                toast.error('That CSV could not be read. Check the file or download the template.');
+            }
+        } catch (err) {
+            // A File read can fail independently of parsing (permissions,
+            // removed file, etc.). Never leave the dialog stuck in a broken state.
+            captureException(err, { context: 'StudentRoster_handleFile' });
+            setImportErrors(['That CSV could not be read. Try choosing the file again.']);
+            setImportRows([]);
+            setRowErrors([]);
+            setImportReport(null);
+            toast.error('That CSV could not be read. Try choosing the file again.');
+        }
     };
 
     const handleImport = async () => {
