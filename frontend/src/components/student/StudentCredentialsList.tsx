@@ -27,6 +27,7 @@ import { getIPFSUrl } from '@/lib/ipfs';
 import { buildStandardsExportDocument, downloadJsonFile } from '@/lib/standardsExport';
 import { debugLog, captureException } from '@/lib/debug';
 import { supabase } from '@/lib/supabase';
+import { toast } from 'sonner';
 
 interface Credential {
     id: string;
@@ -362,10 +363,15 @@ function CredentialCard({ credential }: { credential: Credential }) {
     const [showQRModal, setShowQRModal] = useState(false);
     const [downloading, setDownloading] = useState(false);
 
-    const handleShare = () => {
+    const handleShare = async () => {
         const shareUrl = `${window.location.origin}/verify?token=${credential.token_id}`;
-        navigator.clipboard.writeText(shareUrl);
-        alert('Share link copied to clipboard!');
+        try {
+            await navigator.clipboard.writeText(shareUrl);
+            toast.success('Share link copied to clipboard!');
+        } catch (err) {
+            captureException(err, { context: 'StudentCredentialsList_copyLink' });
+            toast.error('Failed to copy share link. Please try again.');
+        }
     };
 
     const handleDownloadVc = async () => {
@@ -381,7 +387,7 @@ function CredentialCard({ credential }: { credential: Credential }) {
             downloadJsonFile(document, `credential-${credential.token_id}-verifiable-credential.json`);
         } catch (err) {
             captureException(err, { context: 'StudentCredentialsList_downloadVc' });
-            alert('Failed to build the Verifiable Credential export. Please try again.');
+            toast.error('Failed to build the Verifiable Credential export. Please try again.');
         } finally {
             setDownloading(false);
         }
